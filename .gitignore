@@ -20,3 +20,4 @@ venv/
 # Local database
 db.sqlite3
 db_backup_*.sqlite3
+AGENTS.md
