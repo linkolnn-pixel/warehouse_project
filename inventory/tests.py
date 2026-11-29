@@ -9,7 +9,12 @@ from django.urls import reverse
 from django.utils import timezone
 from openpyxl import Workbook
 
-from inventory.exceptions import DocumentAlreadyPostedError, EmptyDocumentError, InsufficientStockError
+from inventory.exceptions import (
+    DocumentAlreadyPostedError,
+    EmptyDocumentError,
+    ExcelImportError,
+    InsufficientStockError,
+)
 from inventory.models import (
     Category,
     Customer,
@@ -289,6 +294,29 @@ class FIFOStockTests(TestCase):
         self.assertEqual(restored.remaining_cost, Decimal("16"))
         self.assertEqual(self.product.get_balance(self.warehouse), 2)
 
+    def test_canceling_an_older_receipt_preserves_current_prices_and_relinks_history(self):
+        Product.objects.filter(pk=self.product.pk).update(cost_price=5, sale_price=15)
+        older = self.receive(3, "10")
+        newer = self.receive(2, "20", warehouse=Warehouse.objects.create(name="Other"))
+
+        process_receipt_unpost(older)
+        self.product.refresh_from_db()
+        self.assertEqual((self.product.cost_price, self.product.sale_price), (20, 30))
+
+        process_receipt_unpost(newer)
+        self.product.refresh_from_db()
+        self.assertEqual((self.product.cost_price, self.product.sale_price), (5, 15))
+
+    def test_canceling_receipt_preserves_manual_price_and_uses_known_legacy_price(self):
+        self.receive(3, "10")
+        newer = self.receive(2, "20")
+        StockLot.objects.filter(receipt_item__receipt=newer).update(previous_cost_price=None, previous_sale_price=None)
+        Product.objects.filter(pk=self.product.pk).update(sale_price=40)
+
+        process_receipt_unpost(newer)
+        self.product.refresh_from_db()
+        self.assertEqual((self.product.cost_price, self.product.sale_price), (10, 40))
+
 
 class InventoryWorkflowTests(TestCase):
     @classmethod
@@ -481,6 +509,91 @@ class InventoryWorkflowTests(TestCase):
         self.assertEqual(result.balance, 5)
         self.assertEqual(result.stock_cost, Decimal("50"))
 
+    def test_stock_filter_displays_selected_warehouse_and_totals_for_all_warehouses(self):
+        process_receipt_post(self._receipt())
+        second_receipt = self._receipt(self.other_warehouse)
+        second_receipt.items.update(quantity=3, cost_price=17)
+        process_receipt_post(second_receipt)
+
+        for selection, quantity, cost in (
+            (self.warehouse.pk, 5, 50),
+            (self.other_warehouse.pk, 3, 51),
+            ("all", 8, 101),
+        ):
+            with self.subTest(warehouse=selection):
+                response = self.client.get(reverse("stock_management"), {"warehouse": selection})
+                row = list(response.context["products"])[0]
+                self.assertEqual((row.balance, row.stock_cost), (quantity, cost))
+                self.assertEqual((response.context["total_quantity"], response.context["total_cost"]), (quantity, cost))
+
+    def test_picker_adds_items_to_existing_sale_and_receipt_drafts(self):
+        receipt = self._receipt()
+        sale = Sale.objects.create(warehouse=self.warehouse, customer=self.customer)
+        SaleItem.objects.create(sale=sale, product=self.product, quantity=1, sale_price=20)
+        second_product = Product.objects.create(name="Another product", cost_price=11, sale_price=21)
+        for target, draft, partner_field, partner in (
+            ("receipt", receipt, "supplier", self.supplier),
+            ("sale", sale, "customer", self.customer),
+        ):
+            with self.subTest(target=target):
+                existing_line = draft.items.get()
+                report = reverse("movement_report") + "?status=draft"
+                picker_url = reverse(
+                    "product_picker",
+                    query={
+                        "target": target,
+                        "document": draft.pk,
+                        "warehouse": self.other_warehouse.pk,
+                        partner_field: partner.pk,
+                        "return_to": report,
+                    },
+                )
+                picked = self.client.post(
+                    picker_url,
+                    {
+                        "selection_complete": "1",
+                        "products": [self.product.pk, second_product.pk],
+                        f"quantity_{second_product.pk}": 2,
+                    },
+                )
+                self.assertEqual(picked.status_code, 302)
+                self.assertEqual(picked.url.split("?")[0], reverse(f"{target}_edit", args=[draft.pk]))
+                self.assertIn(f"quantity_{second_product.pk}=2", picked.url)
+                edit = self.client.get(picked.url)
+                self.assertContains(edit, 'id="add-products-link"')
+                self.assertEqual(edit.context["back_url"], report)
+                self.assertEqual(edit.context["form"]["warehouse"].value(), self.other_warehouse.pk)
+                forms = edit.context["formset"].forms
+                self.assertEqual(len(forms), 2)
+                self.assertEqual(forms[0].instance.pk, existing_line.pk)
+                self.assertEqual(forms[1].initial["product"], second_product)
+
+                data = {
+                    "date": timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
+                    "warehouse": self.other_warehouse.pk,
+                    partner_field: partner.pk,
+                    "delivery_cost": "0",
+                    "delivery_expense": "0",
+                    "items-TOTAL_FORMS": 2,
+                    "items-INITIAL_FORMS": 1,
+                    "items-0-id": existing_line.pk,
+                    "items-0-product": self.product.pk,
+                    "items-0-quantity": existing_line.quantity,
+                    "items-0-cost_price": "10.00",
+                    "items-0-sale_price": "20.00",
+                    "items-1-product": second_product.pk,
+                    "items-1-quantity": 2,
+                    "items-1-cost_price": "11.00",
+                    "items-1-sale_price": "21.00",
+                }
+                saved = self.client.post(picked.url, data)
+                self.assertEqual(saved.status_code, 302)
+                self.assertEqual(type(draft).objects.count(), 1)
+                draft.refresh_from_db()
+                self.assertFalse(draft.posted)
+                self.assertTrue(draft.items.filter(pk=existing_line.pk).exists())
+                self.assertEqual(draft.items.get(product=second_product).quantity, 2)
+
     def test_dashboard_revenue_matches_check_and_profit_subtracts_delivery_once(self):
         receipt = self._receipt()
         process_receipt_post(receipt)
@@ -492,6 +605,66 @@ class InventoryWorkflowTests(TestCase):
         month = _sales_periods(now)[0]["points"]
         self.assertEqual(sum(point["revenue"] for point in month), sale.calculated_total)
         self.assertEqual(sum(point["profit"] for point in month), sale.net_profit)
+
+    def test_catalog_mutations_and_customer_data_require_permissions(self):
+        self.client.force_login(self.reader)
+        self.assertEqual(self.client.get(reverse("products_catalog")).status_code, 200)
+        for url in (
+            reverse("product_edit", args=[self.product.pk]),
+            reverse("product_create"),
+            reverse("category_create"),
+            reverse("upload_products"),
+            reverse("customers_list"),
+            reverse("customer_detail", args=[self.customer.pk]),
+            "/api/customers/",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 403)
+        self.assertEqual(self.client.post(reverse("update_product_category")).status_code, 403)
+        self.reader.user_permissions.add(Permission.objects.get(codename="view_customer"))
+        self.assertEqual(self.client.get("/api/customers/").status_code, 200)
+
+    def test_customer_history_counts_only_posted_sales(self):
+        self.operator.user_permissions.add(Permission.objects.get(codename="view_customer"))
+        process_receipt_post(self._receipt())
+        posted = Sale.objects.create(warehouse=self.warehouse, customer=self.customer, delivery_expense=2)
+        SaleItem.objects.create(sale=posted, product=self.product, quantity=2, sale_price=20)
+        process_sale_post(posted)
+        draft = Sale.objects.create(warehouse=self.warehouse, customer=self.customer)
+        SaleItem.objects.create(sale=draft, product=self.product, quantity=1, sale_price=30)
+
+        card = self.client.get(reverse("customer_detail", args=[self.customer.pk]))
+        self.assertEqual(list(card.context["sales"]), [posted])
+        self.assertEqual(card.context["sales_count"], 1)
+        self.assertEqual(card.context["total_sales"], 40)
+        self.assertEqual(card.context["total_profit"], 18)
+
+    def test_view_only_product_admin_can_open_product(self):
+        staff = get_user_model().objects.create_user(username="staff-reader", is_staff=True)
+        staff.user_permissions.add(Permission.objects.get(codename="view_product"))
+        self.client.force_login(staff)
+        url = reverse("admin:inventory_product_change", args=[self.product.pk])
+        self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_phone_validation_reports_web_and_api_errors(self):
+        self.operator.user_permissions.add(
+            *Permission.objects.filter(codename__in=["view_customer", "change_customer", "add_customer"])
+        )
+        Customer.objects.create(first_name="Existing", phone="+79991234567")
+        url = reverse("customer_detail", args=[self.customer.pk])
+        for phone in ("123", "89991234567"):
+            response = self.client.post(url, {"first_name": "Renamed", "phone": phone})
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("phone", response.context["edit_form"].errors)
+        self.customer.refresh_from_db()
+        self.assertEqual(self.customer.first_name, "Customer")
+
+        duplicate = self.client.post("/api/customers/", {"first_name": "Duplicate", "phone": "89991234567"})
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertIn("phone", duplicate.json())
+        valid = self.client.post("/api/customers/", {"first_name": "Valid", "phone": "(999) 123-45-68"})
+        self.assertEqual(valid.status_code, 201)
+        self.assertEqual(valid.json()["phone"], "+79991234568")
 
 
 class ExcelImportTests(TestCase):
@@ -508,3 +681,34 @@ class ExcelImportTests(TestCase):
         self.assertEqual(import_products_from_excel(source), (2, 0))
         self.assertEqual(list(Product.objects.order_by("pk").values_list("internal_code", flat=True)), ["0001", "0002"])
         self.assertEqual(Product.objects.create(name="Third product").internal_code, "0003")
+
+    def test_import_skips_manual_codes_including_deleted_products(self):
+        Product.objects.create(name="Manual product", internal_code="0001")
+        Product.objects.create(name="Deleted product", internal_code="0003").delete()
+        workbook = Workbook()
+        workbook.active.append(("Наименование", "Закупочная цена", "Цена продажи"))
+        workbook.active.append(("Imported A", 10, 25))
+        workbook.active.append(("Imported B", 20, 40))
+        source = BytesIO()
+        workbook.save(source)
+        source.seek(0)
+
+        self.assertEqual(import_products_from_excel(source), (2, 0))
+        self.assertEqual(Product.objects.get(name="Imported A").internal_code, "0002")
+        self.assertEqual(Product.objects.get(name="Imported B").internal_code, "0004")
+        self.assertEqual(Product.objects.create(name="Next product").internal_code, "0005")
+
+    def test_import_rolls_back_related_objects_when_a_permission_is_missing(self):
+        workbook = Workbook()
+        workbook.active.append(("Наименование", "Закупочная цена", "Цена продажи", "Бренд", "Поставщик"))
+        workbook.active.append(("Imported", 10, 25, "New brand", "New supplier"))
+        source = BytesIO()
+        workbook.save(source)
+        source.seek(0)
+
+        with self.assertRaises(ExcelImportError):
+            import_products_from_excel(source, allow_new_suppliers=False)
+
+        self.assertFalse(Product.objects.exists())
+        self.assertFalse(Category.objects.exists())
+        self.assertFalse(Supplier.objects.exists())

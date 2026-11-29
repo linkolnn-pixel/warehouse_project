@@ -33,10 +33,11 @@
             <i class="fa-solid fa-tags"></i>
             Категории
         </span>
-        <!-- Кнопка добавления категории -->
+        {% if perms.inventory.add_category %}
         <a href="{% url 'category_create' %}?next=products_catalog&amp;return_to={{ request.get_full_path|urlencode:"" }}{% if selected_category %}&amp;parent={{ selected_category.pk }}{% endif %}" class="btn btn-sm btn-outline-primary" title="{% if selected_category %}Добавить подкатегорию{% else %}Добавить категорию{% endif %}">
             <i class="fa-solid fa-plus" aria-hidden="true"></i>
         </a>
+        {% endif %}
     </div>
 
     <!-- Все товары -->
@@ -74,6 +75,7 @@
     <div class="section-heading">
         <h1 class="page-title">{{ page_title }}
         </h1>
+        {% if perms.inventory.add_product %}
         <div class="heading-actions">
             <!-- Excel -->
             <a
@@ -93,6 +95,7 @@
                 Добавить
             </a>
         </div>
+        {% endif %}
     </div>
 
     <!-- =========================
@@ -133,7 +136,7 @@
             </thead>
             <tbody>
                 {% for product in products %}
-                    <tr draggable="true" class="draggable-product" data-product-id="{{ product.id }}">
+                    <tr {% if perms.inventory.change_product %}draggable="true" class="draggable-product" data-product-id="{{ product.id }}"{% endif %}>
                         <!-- Наименование -->
                         <td>
                             <a

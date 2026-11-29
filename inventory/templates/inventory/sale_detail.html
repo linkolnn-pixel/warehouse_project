@@ -33,11 +33,13 @@
 
                 <p>
                     <strong>Клиент:</strong><br>
-                    {% if sale.customer %}
+                    {% if sale.customer and perms.inventory.view_customer %}
                         <a href="{% url 'customer_detail' sale.customer.pk %}?return_to={{ request.get_full_path|urlencode:"" }}" class="text-decoration-none">
                             {{ sale.customer.first_name }}
                             {{ sale.customer.last_name }}
                         </a>
+                    {% elif sale.customer %}
+                        {{ sale.customer.first_name }} {{ sale.customer.last_name }}
                     {% else %}
                         —
                     {% endif %}

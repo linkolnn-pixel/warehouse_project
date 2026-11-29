@@ -167,10 +167,18 @@ class SaleViewSet(DraftDocumentViewSet):
         )
 
 
+class CustomerPermissions(permissions.DjangoModelPermissions):
+    perms_map = {
+        **permissions.DjangoModelPermissions.perms_map,
+        "GET": ["%(app_label)s.view_%(model_name)s"],
+        "HEAD": ["%(app_label)s.view_%(model_name)s"],
+    }
+
+
 class CustomerViewSet(ModelViewSet):
     queryset = Customer.objects.all()
     serializer_class = CustomerSerializer
-    permission_classes = [permissions.DjangoModelPermissions]
+    permission_classes = [CustomerPermissions]
 
     def get_queryset(self):
         queryset = super().get_queryset()

@@ -9,12 +9,14 @@
         <h1 class="page-title">
             👥 Клиенты
         </h1>
+        {% if perms.inventory.add_customer %}
         <a
             href="{% url 'customer_create' %}?next=customers_list&return_to={{ request.get_full_path|urlencode:"" }}"
             class="btn btn-primary"
         >
             ➕ Добавить клиента
         </a>
+        {% endif %}
     </div>
 
     {% if customers %}

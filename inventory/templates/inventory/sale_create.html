@@ -69,7 +69,7 @@
                 <h2 class="h6 mb-0">Товары</h2>
                 <a
                     id="add-products-link"
-                    href="{% url 'product_picker' %}?target=sale"
+                    href="{% url 'product_picker' %}?target=sale{% if is_edit %}&amp;document={{ sale.pk }}&amp;return_to={{ back_url|urlencode:'' }}{% endif %}"
                     class="btn btn-primary"
                 >
                     Добавить товары
@@ -272,16 +272,23 @@ document.getElementById('ajaxCustomerForm').addEventListener('submit', function(
 });
 </script>
 
+{% if is_edit %}<script src="{% static 'inventory/document-picker-draft.js' %}"></script>{% endif %}
 <script>
 document.addEventListener("DOMContentLoaded", function () {
 
-    const STORAGE_KEY = "picker_quantities_sale";
+    const documentId = "{% if is_edit %}{{ sale.pk }}{% endif %}";
+    const STORAGE_KEY = "picker_quantities_sale" + (documentId ? "_" + documentId : "");
     const urlParams = new URLSearchParams(window.location.search);
 
     const customerField = document.getElementById("id_customer") || document.querySelector('select[name="customer"]');
     const warehouseField = document.getElementById("id_warehouse");
     const warehouseBalances = JSON.parse(document.getElementById("sale-warehouse-balances").textContent);
     const addProductsLink = document.getElementById("add-products-link");
+    const pickerReturn = urlParams.get("picker_return") === "1";
+    const restoredRows = documentId && typeof bindDocumentPickerDraft === "function"
+        ? bindDocumentPickerDraft(document.getElementById("sale-form"), addProductsLink, STORAGE_KEY + "_draft",
+            {% if request.method == 'GET' %}pickerReturn{% else %}false{% endif %})
+        : new Set();
 
     let storedQuantities = {};
     try {
@@ -298,6 +305,10 @@ document.addEventListener("DOMContentLoaded", function () {
 
         const params = new URLSearchParams();
         params.append("target", "sale");
+        if (documentId) {
+            params.set("document", documentId);
+            params.set("return_to", "{{ back_url|default:''|escapejs }}");
+        }
         if (warehouseField.value) {
             params.set("warehouse", warehouseField.value);
         }
@@ -393,7 +404,8 @@ document.addEventListener("DOMContentLoaded", function () {
         const targetQty = qtyFromUrl !== null ? qtyFromUrl : qtyFromStorage;
 
         {% if request.method != 'POST' %}
-        if (targetQty !== undefined && targetQty !== null) {
+        const newPickerRow = pickerReturn && !restoredRows.has(row) && !row.querySelector('input[name$="-id"]')?.value;
+        if ((!documentId || newPickerRow) && targetQty !== undefined && targetQty !== null) {
             const parsed = parseInt(targetQty, 10);
             if (!isNaN(parsed) && parsed > 0) {
                 quantityInput.value = parsed;
@@ -426,7 +438,7 @@ document.addEventListener("DOMContentLoaded", function () {
             total += sum;
 
             if (itemTotal) {
-                itemTotal.textContent = sum.toFixed(0) + " ₽";
+                itemTotal.textContent = sum.toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " ₽";
             }
         });
 
@@ -434,7 +446,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
        const grandTotalElement = document.getElementById("total-sale");
         if (grandTotalElement) {
-            grandTotalElement.textContent = total.toFixed(0);
+            grandTotalElement.textContent = total.toLocaleString("ru-RU", { maximumFractionDigits: 2 });
         }
     }
     /* ==========================================
@@ -455,7 +467,6 @@ document.addEventListener("DOMContentLoaded", function () {
     });
 
     document.querySelectorAll('input[name$="-sale_price"]').forEach(function (input) {
-        input.setAttribute("step", "1");
         input.addEventListener("input", updateTotal);
     });
 
@@ -517,7 +528,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
     /* Первичный расчет и формирование ссылки при загрузке */
     updateTotal();
-    updateAddProductsLink();
+    warehouseField.dispatchEvent(new Event("change"));
 });
 </script>
 

@@ -1,3 +1,4 @@
+from decimal import Decimal
 from functools import wraps
 
 from django.contrib import messages
@@ -12,7 +13,7 @@ from rest_framework.generics import get_object_or_404
 
 from inventory.exceptions import InventoryError
 from inventory.forms import ReceiptForm, ReceiptItemForm, SaleForm, SaleItemForm
-from inventory.models import Product, Receipt, ReceiptItem, Sale, SaleItem, StockBalance
+from inventory.models import Product, Receipt, ReceiptItem, Sale, SaleItem, StockBalance, Warehouse
 from inventory.navigation import return_destination, url_with_return
 from inventory.services import (
     process_receipt_post,
@@ -44,23 +45,40 @@ def _document_detail_url(request, route, pk):
     return url_with_return(reverse(route, kwargs={"pk": pk}), _document_return_url(request))
 
 
-def _sale_form_balances(formset, warehouse):
-    products = {}
+def _sale_form_balances(formset, warehouse: Warehouse | None):
+    products: dict[str, int] = {}
     for form in formset:
         product = getattr(form, "cleaned_data", {}).get("product") or form.initial.get("product")
         product_id = getattr(product, "pk", product) or form.instance.product_id
         if product_id:
             products[form.prefix] = product_id
 
-    balances: dict[int, dict] = {}
+    balances: dict[int, dict[int, Decimal]] = {}
     rows = StockBalance.objects.filter(product_id__in=products.values())
     for warehouse_id, product_id, quantity in rows.values_list("warehouse_id", "product_id", "quantity"):
         balances.setdefault(warehouse_id, {})[product_id] = quantity
 
-    selected_balances = balances.get(warehouse.pk, {})
+    selected_balances = balances.get(warehouse.pk, {}) if warehouse else {}
     for form in formset:
-        form.initial["balance"] = selected_balances.get(products.get(form.prefix), 0)
+        form.initial["balance"] = selected_balances.get(products.get(form.prefix, 0), 0)
     return balances
+
+
+def _additional_products(request, document):
+    ids = [
+        value for value in request.GET.getlist("products") if value.isascii() and value.isdecimal() and len(value) <= 19
+    ]
+    return list(Product.objects.filter(pk__in=ids).exclude(pk__in=document.items.values("product_id")).order_by("pk"))
+
+
+def _picker_header(request, counterparty):
+    if request.GET.get("picker_return") != "1":
+        return {}
+    return {
+        field: int(value)
+        for field in ("warehouse", counterparty)
+        if (value := request.GET.get(field, "")).isascii() and value.isdecimal() and len(value) <= 19
+    }
 
 
 @login_required
@@ -250,9 +268,18 @@ def sale_edit(request, pk):
         messages.error(request, "Нельзя редактировать проведенный документ. Сначала отмените проведение.")
         return redirect(_document_detail_url(request, "sale_detail", pk))
 
-    warehouse = sale.warehouse
+    header = _picker_header(request, "customer")
+    warehouse = select_warehouse(str(header["warehouse"])) if "warehouse" in header else sale.warehouse
+    additional_products = _additional_products(request, sale)
+    initial = [{"product": p, "quantity": 1, "sale_price": p.sale_price} for p in additional_products]
     SaleItemFormSetDynamic = inlineformset_factory(
-        Sale, SaleItem, form=SaleItemForm, extra=0, can_delete=True, min_num=1, validate_min=True
+        Sale,
+        SaleItem,
+        form=SaleItemForm,
+        extra=max(len(initial) - (not sale.items.exists()), 0),
+        can_delete=True,
+        min_num=1,
+        validate_min=True,
     )
 
     if request.method == "POST":
@@ -273,8 +300,8 @@ def sale_edit(request, pk):
         else:
             messages.error(request, "Ошибка сохранения! Проверьте данные.")
     else:
-        form = SaleForm(instance=sale)
-        formset = SaleItemFormSetDynamic(instance=sale)
+        form = SaleForm(instance=sale, initial=header)
+        formset = SaleItemFormSetDynamic(instance=sale, initial=initial)
 
     return render(
         request,
@@ -284,6 +311,7 @@ def sale_edit(request, pk):
             "formset": formset,
             "is_edit": True,
             "sale": sale,
+            "back_url": _document_return_url(request),
             "warehouse_balances": _sale_form_balances(
                 formset, getattr(form, "cleaned_data", {}).get("warehouse") or warehouse
             ),
@@ -303,8 +331,19 @@ def receipt_edit(request, pk):
         messages.error(request, "Нельзя редактировать проведенный документ. Сначала отмените проведение.")
         return redirect(_document_detail_url(request, "receipt_detail", pk))
 
+    additional_products = _additional_products(request, receipt)
+    initial = [
+        {"product": p, "quantity": 1, "cost_price": p.cost_price, "sale_price": p.sale_price}
+        for p in additional_products
+    ]
     ReceiptItemFormSetDynamic = inlineformset_factory(
-        Receipt, ReceiptItem, form=ReceiptItemForm, extra=0, can_delete=True, min_num=1, validate_min=True
+        Receipt,
+        ReceiptItem,
+        form=ReceiptItemForm,
+        extra=max(len(initial) - (not receipt.items.exists()), 0),
+        can_delete=True,
+        min_num=1,
+        validate_min=True,
     )
 
     if request.method == "POST":
@@ -314,13 +353,13 @@ def receipt_edit(request, pk):
         if form.is_valid() and formset.is_valid():
             receipt = form.save()
             formset.save()
-            messages.success(request, f"Приход №{receipt.id} успешно обновлен.")
+            messages.success(request, f"Приход №{receipt.number} успешно обновлен.")
             return redirect(_document_detail_url(request, "receipt_detail", pk))
         else:
             messages.error(request, "Ошибка сохранения! Проверьте данные.")
     else:
-        form = ReceiptForm(instance=receipt)
-        formset = ReceiptItemFormSetDynamic(instance=receipt)
+        form = ReceiptForm(instance=receipt, initial=_picker_header(request, "supplier"))
+        formset = ReceiptItemFormSetDynamic(instance=receipt, initial=initial)
 
     return render(
         request,
@@ -330,6 +369,7 @@ def receipt_edit(request, pk):
             "formset": formset,
             "is_edit": True,
             "receipt": receipt,
+            "back_url": _document_return_url(request),
             "detail_url": _document_detail_url(request, "receipt_detail", pk),
         },
     )

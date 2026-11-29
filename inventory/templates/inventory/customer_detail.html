@@ -9,9 +9,11 @@
         <h1 class="page-title">Клиент</h1>
         <div class="heading-actions">
             <!-- Кнопка вызова модального окна -->
-            <button type="button" class="btn btn-primary btn-sm me-md-2" data-bs-toggle="modal" data-bs-target="#editCustomerModal">
-                <i class="fa-solid fa-pen"></i> Редактировать
-            </button>
+            {% if perms.inventory.change_customer %}
+                <button type="button" class="btn btn-primary btn-sm me-md-2" data-bs-toggle="modal" data-bs-target="#editCustomerModal">
+                    <i class="fa-solid fa-pen"></i> Редактировать
+                </button>
+            {% endif %}
             <a href="{{ back_url }}" class="btn btn-outline-secondary btn-sm">
                 <i class="fas fa-arrow-left"></i> Назад
             </a>
@@ -93,8 +95,7 @@
                                             {% if not forloop.last %}<br>{% endif %}
                                         {% endfor %}
                                     </td>
-                                    <!-- Используем annotated_total, как во views.py -->
-                                    <td><strong>{{ sale.annotated_total|floatformat:2 }} ₽</strong></td>
+                                    <td><strong>{{ sale.calculated_total|floatformat:2 }} ₽</strong></td>
                                     <!-- Выводим чистую прибыль чека -->
                                     <td class="text-success fw-bold">{{ sale.net_profit|floatformat:2|default:"0" }} ₽</td>
                                 </tr>
@@ -104,7 +105,7 @@
                 </div>
             {% else %}
                 <div class="alert alert-info mb-0">
-                    У этого клиента пока нет продаж.
+                    У этого клиента пока нет проведённых продаж.
                 </div>
             {% endif %}
         </div>
@@ -114,6 +115,7 @@
 <!-- ========================================== -->
 <!-- МОДАЛЬНОЕ ОКНО ДЛЯ РЕДАКТИРОВАНИЯ КЛИЕНТА  -->
 <!-- ========================================== -->
+{% if perms.inventory.change_customer %}
 <div class="modal fade" id="editCustomerModal" tabindex="-1" aria-labelledby="editCustomerModalLabel" aria-hidden="true">
   <div class="modal-dialog">
     <div class="modal-content">
@@ -124,17 +126,20 @@
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Закрыть"></button>
           </div>
           <div class="modal-body">
+              {% if edit_form.errors %}
+                  <div class="alert alert-danger">{{ edit_form.errors }}</div>
+              {% endif %}
               <div class="mb-3">
-                  <label class="form-label fw-bold">Имя</label>
-                  <input type="text" name="first_name" class="form-control" value="{{ customer.first_name|default:'' }}" required>
+                  <label for="modalFirstName" class="form-label fw-bold">Имя</label>
+                  <input id="modalFirstName" type="text" name="first_name" class="form-control" value="{{ edit_form.first_name.value|default_if_none:'' }}" required>
               </div>
               <div class="mb-3">
-                  <label class="form-label fw-bold">Фамилия</label>
-                  <input type="text" name="last_name" class="form-control" value="{{ customer.last_name|default:'' }}">
+                  <label for="modalLastName" class="form-label fw-bold">Фамилия</label>
+                  <input id="modalLastName" type="text" name="last_name" class="form-control" value="{{ edit_form.last_name.value|default_if_none:'' }}">
               </div>
               <div class="mb-3">
-                  <label class="form-label fw-bold">Телефон</label>
-                  <input type="text" name="phone" id="modalPhoneInput" class="form-control" value="{{ customer.phone|default:'' }}" placeholder="+7 (___) ___-__-__">
+                  <label for="modalPhoneInput" class="form-label fw-bold">Телефон</label>
+                  <input type="text" name="phone" id="modalPhoneInput" class="form-control" value="{{ edit_form.phone.value|default_if_none:'' }}" placeholder="+7 (___) ___-__-__">
               </div>
           </div>
           <div class="modal-footer">
@@ -150,13 +155,17 @@
 <script src="https://unpkg.com/imask"></script>
 <script>
     document.addEventListener("DOMContentLoaded", function () {
+        {% if edit_form.errors %}
+            bootstrap.Modal.getOrCreateInstance(document.getElementById("editCustomerModal")).show();
+        {% endif %}
         var phoneInput = document.getElementById('modalPhoneInput');
-        if (phoneInput) {
+        if (phoneInput && typeof IMask === "function") {
             IMask(phoneInput, {
                 mask: '+{7} (000) 000-00-00'
             });
         }
     });
 </script>
+{% endif %}
 
 {% endblock %}

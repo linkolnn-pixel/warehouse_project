@@ -83,12 +83,12 @@ class Customer(SoftDeleteModel):
         verbose_name_plural = "Клиенты"
         ordering = ["last_name", "first_name"]
 
-    def normalize_phone(self):
-        if not self.phone:
-            self.phone = None
-            return
+    @staticmethod
+    def normalized_phone(phone: str | None) -> str | None:
+        if not phone:
+            return None
 
-        cleaned = re.sub(r"[^\d+]", "", self.phone)
+        cleaned = re.sub(r"[^\d+]", "", phone)
 
         if cleaned.startswith("8") and len(cleaned) == 11:
             cleaned = "+7" + cleaned[1:]
@@ -102,10 +102,13 @@ class Customer(SoftDeleteModel):
         if not re.fullmatch(r"\+7\d{10}", cleaned):
             raise ValidationError({"phone": "Введите телефон в формате +79999999999"})
 
-        self.phone = cleaned
+        return cleaned
+
+    def clean(self):
+        super().clean()
+        self.phone = self.normalized_phone(self.phone)
 
     def save(self, *args, **kwargs):
-        self.normalize_phone()
         self.full_clean()
         super().save(*args, **kwargs)
 
@@ -154,14 +157,22 @@ class ProductCodeSequence(models.Model):
     def reserve_codes(cls, count):
         # Блокируем строку, чтобы никто другой не мог её читать/писать пока мы работаем
         sequence, _ = cls.objects.select_for_update().get_or_create(pk=1)
-        current_code = sequence.next_code
-        sequence.next_code += count
+        codes = []
+        while len(codes) < count:
+            candidates = range(sequence.next_code, sequence.next_code + min(count - len(codes), 500))
+            taken = set(
+                Product.all_objects.filter(internal_code__in=[f"{code:04d}" for code in candidates]).values_list(
+                    "internal_code", flat=True
+                )
+            )
+            codes.extend(code for code in candidates if f"{code:04d}" not in taken)
+            sequence.next_code = candidates.stop
         sequence.save(update_fields=["next_code"])
-        return range(current_code, sequence.next_code)
+        return codes
 
     @classmethod
     def get_next_code(cls):
-        return cls.reserve_codes(1).start
+        return cls.reserve_codes(1)[0]
 
 
 class DocumentSequence(models.Model):
@@ -392,6 +403,8 @@ class StockLot(models.Model):
     receipt_item = models.OneToOneField(ReceiptItem, on_delete=models.PROTECT, null=True)
     remaining_quantity = models.DecimalField(max_digits=10, decimal_places=2)
     remaining_cost = models.DecimalField(max_digits=20, decimal_places=2)
+    previous_cost_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, editable=False)
+    previous_sale_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, editable=False)
 
 
 class StockAllocation(models.Model):

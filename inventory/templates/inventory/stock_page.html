@@ -450,12 +450,15 @@
             {% endfor %}
         </select>
 
-        <select class="column-filter toolbar-control" data-column="8" aria-label="Фильтр по складу">
-            <option value="">Все склады</option>
-            {% for w in warehouses %}
-                <option value="{{ w.name }}">{{ w.name }}</option>
-            {% endfor %}
-        </select>
+        <form method="get">
+            <select name="warehouse" class="toolbar-control" aria-label="Фильтр по складу" onchange="this.form.submit()">
+                <option value="all"{% if all_warehouses %} selected{% endif %}>Все склады</option>
+                {% for w in warehouses %}
+                    <option value="{{ w.pk }}"{% if warehouse.pk == w.pk %} selected{% endif %}>{{ w.name }}</option>
+                {% endfor %}
+            </select>
+            <noscript><button type="submit" class="btn btn-primary">Показать</button></noscript>
+        </form>
 
         <button type="button" id="in-stock-toggle" class="filter-toggle" aria-pressed="false">
             <span class="toggle-dot" aria-hidden="true"></span>
@@ -502,7 +505,7 @@
                     <td class="col-num col-profit" data-order="{{ product.profit_per_unit|default:0 }}">{{ product.profit_per_unit|floatformat:2 }} ₽</td>
                     <td class="col-muted">{{ product.internal_code }}</td>
                     <td class="col-muted">{{ product.sku|default:"—" }}</td>
-                    <td class="col-muted">{{ warehouse.name|default:"Нет складов" }}</td>
+                    <td class="col-muted">{% if all_warehouses and warehouses %}Все склады{% else %}{{ warehouse.name|default:"Нет складов" }}{% endif %}</td>
                 </tr>
             {% empty %}
                 <tr>

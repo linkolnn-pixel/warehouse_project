@@ -215,11 +215,13 @@
                         <i class="fa-solid fa-boxes-stacked fa-fw me-1" aria-hidden="true"></i>Каталог
                     </a>
                 </li>
+                {% if perms.inventory.view_customer %}
                 <li class="nav-item">
                     <a href="{% url 'customers_list' %}" class="nav-link{% if route == 'customers_list' or route == 'customer_create' or route == 'customer_detail' %} active{% endif %}"{% if route == 'customers_list' %} aria-current="page"{% endif %}>
                         <i class="fa-solid fa-users fa-fw me-1" aria-hidden="true"></i>Клиенты
                     </a>
                 </li>
+                {% endif %}
                 <li class="nav-item">
                     <a href="{% url 'sale_create' %}" class="nav-link{% if route == 'sale_create' or route == 'sale_edit' or route == 'sale_detail' %} active{% endif %}"{% if route == 'sale_create' %} aria-current="page"{% endif %}>
                         <i class="fa-solid fa-cart-shopping fa-fw me-1" aria-hidden="true"></i>Продажа

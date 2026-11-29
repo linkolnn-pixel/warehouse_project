@@ -130,6 +130,17 @@ class CustomerForm(forms.ModelForm):
             "last_name": forms.TextInput(attrs={"class": "form-control"}),
         }
 
+    def clean_phone(self):
+        phone = self.cleaned_data.get("phone")
+        if phone:
+            try:
+                phone = Customer.normalized_phone(phone)
+            except forms.ValidationError as error:
+                raise forms.ValidationError(error.message_dict["phone"]) from error
+            if Customer.all_objects.filter(phone=phone).exclude(pk=self.instance.pk).exists():
+                raise forms.ValidationError("Клиент с таким телефоном уже существует.")
+        return phone
+
     def clean(self):
         cleaned_data = super().clean()
         first_name = cleaned_data.get("first_name")
@@ -138,7 +149,7 @@ class CustomerForm(forms.ModelForm):
         if not first_name:
             self.add_error("first_name", "Введите имя клиента")
 
-        if first_name and last_name:
+        if self.instance._state.adding and first_name and last_name:
             exists = (
                 Customer.objects.filter(
                     first_name__iexact=first_name.strip(),

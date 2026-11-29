@@ -1,12 +1,9 @@
-from decimal import Decimal
 from urllib.parse import urlencode
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
-from django.core.exceptions import PermissionDenied
-from django.db import IntegrityError
-from django.db.models import DecimalField, F, Sum
-from django.db.models.functions import Coalesce
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import IntegrityError, transaction
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -103,59 +100,53 @@ def customer_create(request):
 
 
 @login_required
+@permission_required("inventory.view_customer", raise_exception=True)
 def customers_list(request):
     customers = Customer.objects.order_by("last_name", "first_name")
     return render(request, "inventory/customers.html", {"customers": customers})
 
 
 @login_required
+@permission_required("inventory.view_customer", raise_exception=True)
 def customer_detail(request, pk):
     customer = get_object_or_404(Customer, pk=pk)
     back_url = return_destination(request, reverse("customers_list"), "customers_list", "sale_detail")
 
-    # Обработка сохранения данных из модального окна
+    form = CustomerForm(instance=customer)
     if request.method == "POST":
         if not request.user.has_perm("inventory.change_customer"):
             raise PermissionDenied
-        customer.first_name = request.POST.get("first_name", customer.first_name)
-        customer.last_name = request.POST.get("last_name", customer.last_name)
-        customer.phone = request.POST.get("phone", customer.phone)
-        customer.save()
-
-        messages.success(request, "Данные клиента успешно обновлены.")
-        return redirect(url_with_return(reverse("customer_detail", kwargs={"pk": pk}), back_url))
+        form = CustomerForm(request.POST, instance=customer)
+        try:
+            with transaction.atomic():
+                if form.is_valid():
+                    form.save()
+                    messages.success(request, "Данные клиента успешно обновлены.")
+                    return redirect(url_with_return(reverse("customer_detail", kwargs={"pk": pk}), back_url))
+        except ValidationError as error:
+            form.add_error(None, error)
+        except IntegrityError:
+            form.add_error("phone", "Клиент с таким телефоном уже существует.")
+        customer.refresh_from_db()
 
     # Подсчет статистики и истории продаж
-    sales = (
-        Sale.objects.filter(customer=customer)
-        .annotate(
-            annotated_total=Coalesce(
-                Sum(
-                    F("items__quantity") * F("items__sale_price"),
-                    output_field=DecimalField(),
-                ),
-                Decimal("0.00"),
-            )
-        )
-        .order_by("-date", "-id")
+    sales = list(
+        Sale.objects.filter(customer=customer, posted=True).prefetch_related("items__product").order_by("-date", "-id")
     )
-
-    total_sales = sales.aggregate(total=Coalesce(Sum("annotated_total"), Decimal("0.00")))["total"]
-    total_profit = sum(sale.net_profit for sale in sales) if sales else 0
-
-    sales_count = sales.count()
 
     return render(
         request,
         "inventory/customer_detail.html",
         {
             "customer": customer,
+            "edit_form": form,
             "sales": sales,
-            "sales_count": sales_count,
-            "total_sales": total_sales,
-            "total_profit": total_profit,
+            "sales_count": len(sales),
+            "total_sales": sum(sale.calculated_total for sale in sales),
+            "total_profit": sum(sale.net_profit for sale in sales),
             "back_url": back_url,
         },
+        status=400 if form.errors else 200,
     )
 
 
