@@ -11,11 +11,14 @@ from rest_framework.generics import get_object_or_404
 
 from inventory.models import Category, Product, Receipt, Sale, Transaction, Warehouse
 from inventory.navigation import return_destination
+from inventory.services import select_warehouse
 
 
 @login_required
 def stock_management_view(request):
-    warehouse = Warehouse.objects.first()  # Берем первый склад для отображения
+    warehouse_selection = request.GET.get("warehouse", "")
+    all_warehouses = warehouse_selection == "all"
+    warehouse = None if all_warehouses else select_warehouse(warehouse_selection)
     categories = Category.objects.all()
     warehouses = Warehouse.objects.all()
 
@@ -28,7 +31,11 @@ def stock_management_view(request):
     )
 
     warehouse_id = warehouse.id if warehouse else None
-    products = Product.objects.with_balances(warehouse_id).select_related("category").order_by("name")
+    products = (
+        Product.objects.with_balances(warehouse_id, all_warehouses=all_warehouses)
+        .select_related("category")
+        .order_by("name")
+    )
 
     total_quantity = 0
     total_cost = 0
@@ -56,6 +63,7 @@ def stock_management_view(request):
             "products": page_obj,
             "page_obj": page_obj,
             "warehouse": warehouse,
+            "all_warehouses": all_warehouses,
             "warehouses": warehouses,
             "categories": categories,
             "brands": brands,

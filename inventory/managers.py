@@ -19,7 +19,7 @@ class ActiveManager(models.Manager):
 
 
 class ProductManager(ActiveManager):
-    def with_balances(self, warehouse_id=None):
+    def with_balances(self, warehouse_id=None, *, all_warehouses=False):
         """
         Возвращает QuerySet товаров, к каждому из которых добавлены поля:
         - balance (остаток на указанном складе)
@@ -30,7 +30,7 @@ class ProductManager(ActiveManager):
 
         qs = self.get_queryset()
 
-        if not warehouse_id:
+        if not warehouse_id and not all_warehouses:
             # Если склад не передан, возвращаем товары с нулевыми остатками
             return qs.annotate(
                 balance=Value(0, output_field=IntegerField()),
@@ -40,16 +40,16 @@ class ProductManager(ActiveManager):
                 stock_profit=Value(0.00, output_field=DecimalField()),
             )
 
-        balances = StockBalance.objects.filter(product_id=OuterRef("pk"), warehouse_id=warehouse_id)
-        lots = (
-            StockLot.objects.filter(balance__product_id=OuterRef("pk"), balance__warehouse_id=warehouse_id)
-            .values("balance_id")
-            .annotate(cost=Sum("remaining_cost"))
-            .values("cost")
-        )
+        balances = StockBalance.objects.filter(product_id=OuterRef("pk"))
+        stock_lots = StockLot.objects.filter(balance__product_id=OuterRef("pk"))
+        if not all_warehouses:
+            balances = balances.filter(warehouse_id=warehouse_id)
+            stock_lots = stock_lots.filter(balance__warehouse_id=warehouse_id)
+        quantities = balances.order_by().values("product_id").annotate(total=Sum("quantity")).values("total")
+        lots = stock_lots.order_by().values("balance__product_id").annotate(cost=Sum("remaining_cost")).values("cost")
 
         return qs.annotate(
-            balance=Coalesce(Subquery(balances.values("quantity")), Value(0), output_field=DecimalField()),
+            balance=Coalesce(Subquery(quantities), Value(0), output_field=DecimalField()),
             # Прибыль = Цена продажи - Закупочная цена
             profit_per_unit=F("sale_price") - F("cost_price"),
             stock_cost=Coalesce(Subquery(lots), Value(0), output_field=DecimalField()),

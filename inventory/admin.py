@@ -93,7 +93,9 @@ class ProductAdmin(admin.ModelAdmin):
 
     def get_form(self, request, obj=None, **kwargs):
         form = super().get_form(request, obj, **kwargs)
-        form.base_fields["internal_code"].required = False
+        field = form.base_fields.get("internal_code")
+        if field is not None:
+            field.required = False
         return form
 
 

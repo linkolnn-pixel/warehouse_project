@@ -70,7 +70,7 @@
                 <h2 class="h6 mb-0">Товары</h2>
                 <a
                     id="add-products-link"
-                    href="{% url 'product_picker' %}?target=receipt"
+                    href="{% url 'product_picker' %}?target=receipt{% if is_edit %}&amp;document={{ receipt.pk }}&amp;return_to={{ back_url|urlencode:'' }}{% endif %}"
                     class="btn btn-primary"
                 >
                     Добавить товары
@@ -187,16 +187,23 @@
   </div>
 </div>
 
+{% if is_edit %}<script src="{% static 'inventory/document-picker-draft.js' %}"></script>{% endif %}
 <script>
 document.addEventListener("DOMContentLoaded", function () {
 
-    const STORAGE_KEY = "picker_quantities_receipt";
+    const documentId = "{% if is_edit %}{{ receipt.pk }}{% endif %}";
+    const STORAGE_KEY = "picker_quantities_receipt" + (documentId ? "_" + documentId : "");
     const urlParams = new URLSearchParams(window.location.search);
 
     const supplierField = document.getElementById("id_supplier") || document.querySelector('select[name="supplier"]');
     const warehouseField = document.getElementById("id_warehouse");
     const addProductsLink = document.getElementById("add-products-link");
     const receiptForm = document.getElementById("receipt-form") || document.querySelector("form[method='post']");
+    const pickerReturn = urlParams.get("picker_return") === "1";
+    const restoredRows = documentId && typeof bindDocumentPickerDraft === "function"
+        ? bindDocumentPickerDraft(receiptForm, addProductsLink, STORAGE_KEY + "_draft",
+            {% if request.method == 'GET' %}pickerReturn{% else %}false{% endif %})
+        : new Set();
 
     let storedQuantities = {};
     try {
@@ -221,7 +228,7 @@ document.addEventListener("DOMContentLoaded", function () {
             if (!quantityInput || !costPriceInput) return;
 
             const quantity = parseInt(quantityInput.value || 0, 10);
-            const price = parseInt(String(costPriceInput.value || "0").replace(",", "."), 10);
+            const price = parseFloat(String(costPriceInput.value || "0").replace(",", "."));
 
             const sum = (isNaN(quantity) ? 0 : quantity) * (isNaN(price) ? 0 : price);
             total += sum;
@@ -230,16 +237,15 @@ document.addEventListener("DOMContentLoaded", function () {
         // Прибавляем стоимость доставки
         const deliveryInput = document.getElementById("id_delivery_cost");
         if (deliveryInput) {
-            const deliveryVal = parseInt(String(deliveryInput.value || "0").replace(",", "."), 10);
+            const deliveryVal = parseFloat(String(deliveryInput.value || "0").replace(",", "."));
             if (!isNaN(deliveryVal)) {
                 total += deliveryVal;
             }
         }
 
-        // Выводим общий итог без копеек
         const totalElement = document.getElementById("grand-total");
         if (totalElement) {
-            totalElement.textContent = total.toFixed(0);
+            totalElement.textContent = total.toLocaleString("ru-RU", { maximumFractionDigits: 2 });
         }
     }
 
@@ -249,12 +255,6 @@ document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll(".receipt-item-row").forEach(function (row) {
         const productInput = row.querySelector("input[name$='-product']");
         const quantityInput = row.querySelector("input[name$='-quantity']");
-        const costPriceInput = row.querySelector('input[name$="-cost_price"]');
-        const salePriceInput = row.querySelector('input[name$="-sale_price"]');
-
-        if (costPriceInput) costPriceInput.setAttribute("step", "1");
-        if (salePriceInput) salePriceInput.setAttribute("step", "1");
-
         if (!productInput || !quantityInput) return;
 
         quantityInput.setAttribute("min", "1");
@@ -268,7 +268,8 @@ document.addEventListener("DOMContentLoaded", function () {
         const targetQty = qtyFromUrl !== null ? qtyFromUrl : qtyFromStorage;
 
         {% if request.method != 'POST' %}
-        if (targetQty !== undefined && targetQty !== null) {
+        const newPickerRow = pickerReturn && !restoredRows.has(row) && !row.querySelector('input[name$="-id"]')?.value;
+        if ((!documentId || newPickerRow) && targetQty !== undefined && targetQty !== null) {
             const parsed = parseInt(targetQty, 10);
             if (!isNaN(parsed) && parsed > 0) {
                 quantityInput.value = parsed;
@@ -292,6 +293,10 @@ document.addEventListener("DOMContentLoaded", function () {
             params.set("warehouse", warehouseField.value);
         }
         params.append("target", "receipt");
+        if (documentId) {
+            params.set("document", documentId);
+            params.set("return_to", "{{ back_url|default:''|escapejs }}");
+        }
 
         if (supplierField && supplierField.value) {
             params.append("supplier", supplierField.value);
@@ -351,7 +356,6 @@ document.addEventListener("DOMContentLoaded", function () {
 
     const deliveryCostInput = document.getElementById("id_delivery_cost");
     if (deliveryCostInput) {
-        deliveryCostInput.setAttribute("step", "1");
         deliveryCostInput.addEventListener("input", updateTotal); // Пересчитываем итог при изменении доставки
     }
 

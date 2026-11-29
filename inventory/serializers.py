@@ -1,7 +1,7 @@
-import re
-
-from django.db import transaction
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
 from rest_framework import serializers
+from rest_framework.validators import UniqueValidator
 
 from .models import (
     Category,
@@ -228,28 +228,33 @@ class SaleSerializer(serializers.ModelSerializer):
         return sale
 
 
+class CustomerPhoneField(serializers.CharField):
+    def to_internal_value(self, data):
+        try:
+            return Customer.normalized_phone(super().to_internal_value(data)) or ""
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(error.message_dict["phone"]) from error
+
+
 class CustomerSerializer(serializers.ModelSerializer):
+    phone = CustomerPhoneField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        max_length=20,
+        validators=[UniqueValidator(queryset=Customer.all_objects.all(), message="Этот телефон уже используется.")],
+    )
+
     class Meta:
         model = Customer
         fields = ["id", "first_name", "last_name", "phone"]
         read_only_fields = ["id"]
 
-    def validate_phone(self, value):
-        if not value:
-            return value
-
-        cleaned = re.sub(r"[^\d+]", "", value)
-
-        if cleaned.startswith("8") and len(cleaned) == 11:
-            cleaned = "+7" + cleaned[1:]
-
-        elif cleaned.startswith("9") and len(cleaned) == 10:
-            cleaned = "+7" + cleaned
-
-        elif cleaned.startswith("7") and len(cleaned) == 11:
-            cleaned = "+" + cleaned
-
-        if not re.match(r"^\+7\d{10}$", cleaned):
-            raise serializers.ValidationError("Введите телефон в формате +79999999999")
-
-        return cleaned
+    @transaction.atomic
+    def save(self, **kwargs):
+        try:
+            return super().save(**kwargs)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(error.message_dict) from error
+        except IntegrityError as error:
+            raise serializers.ValidationError({"phone": "Этот телефон уже используется."}) from error

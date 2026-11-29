@@ -17,6 +17,7 @@ from .models import (
     Product,
     ProductCodeSequence,
     Receipt,
+    ReceiptItem,
     Sale,
     SaleItem,
     StockAllocation,
@@ -37,7 +38,7 @@ def select_warehouse(warehouse_id=""):
 
 
 @transaction.atomic
-def import_products_from_excel(file_obj) -> tuple[int, int]:
+def import_products_from_excel(file_obj, *, allow_new_categories=True, allow_new_suppliers=True) -> tuple[int, int]:
     """
     Импорт товаров из Excel.
     Возвращает: (количество_созданных, количество_пропущенных)
@@ -191,6 +192,8 @@ def import_products_from_excel(file_obj) -> tuple[int, int]:
             category_obj = categories_cache.get(brand_name)
 
             if category_obj is None:
+                if not allow_new_categories:
+                    raise ExcelImportError("Для создания категорий при импорте нужно право на добавление категорий.")
                 category_obj = Category.objects.create(
                     name=brand_name,
                     parent=None,
@@ -205,6 +208,10 @@ def import_products_from_excel(file_obj) -> tuple[int, int]:
             supplier_obj = suppliers_cache.get(supplier_name)
 
             if supplier_obj is None:
+                if not allow_new_suppliers:
+                    raise ExcelImportError(
+                        "Для создания поставщиков при импорте нужно право на добавление поставщиков."
+                    )
                 supplier_obj = Supplier.objects.create(company_name=supplier_name)
 
                 suppliers_cache[supplier_name] = supplier_obj
@@ -300,6 +307,8 @@ def process_receipt_post(receipt: Receipt) -> Receipt:
                 receipt_item=item,
                 remaining_quantity=sellable,
                 remaining_cost=_money(lot_cost * sellable / item.quantity),
+                previous_cost_price=product.cost_price,
+                previous_sale_price=product.sale_price,
             )
         )
         balance.quantity += item.quantity
@@ -326,6 +335,50 @@ def process_receipt_post(receipt: Receipt) -> Receipt:
     return receipt
 
 
+def _restore_receipt_prices(receipt, products, lots):
+    by_product = {}
+    for lot in sorted(lots.values(), key=lambda lot: lot.pk):
+        by_product.setdefault(lot.balance.product_id, []).append(lot)
+
+    for product_id, canceled in by_product.items():
+        first, last = canceled[0], canceled[-1]
+        other_lots = StockLot.objects.filter(
+            balance__product_id=product_id, receipt_item__receipt__posted=True
+        ).select_related("receipt_item")
+        newer = other_lots.filter(pk__gt=last.pk).order_by("pk").first()
+
+        previous_cost = first.previous_cost_price
+        previous_sale = first.previous_sale_price
+        if previous_cost is None or previous_sale is None:
+            # Lots created before price snapshots can use an earlier posted receipt when one exists.
+            older = other_lots.filter(pk__lt=first.pk).order_by("-pk").first()
+            previous_item = (
+                older.receipt_item
+                if older
+                else ReceiptItem.objects.filter(
+                    product_id=product_id, receipt__posted=True, receipt__date__lte=receipt.date, stocklot__isnull=True
+                )
+                .exclude(receipt=receipt)
+                .order_by("-receipt__date", "-receipt_id", "-pk")
+                .first()
+            )
+            if previous_item is not None:
+                previous_cost = previous_item.cost_price if previous_cost is None else previous_cost
+                previous_sale = previous_item.sale_price if previous_sale is None else previous_sale
+
+        target = newer if newer is not None else products[product_id]
+        # Preserve later receipts and manual edits, and keep the rollback chain intact.
+        updates = []
+        for field, previous in (("cost_price", previous_cost), ("sale_price", previous_sale)):
+            target_field = f"previous_{field}" if newer is not None else field
+            if getattr(target, target_field) == getattr(last.receipt_item, field):
+                if previous is not None or newer is not None:
+                    setattr(target, target_field, previous)
+                    updates.append(target_field)
+        if updates:
+            target.save(update_fields=updates)
+
+
 @transaction.atomic
 def process_receipt_unpost(receipt: Receipt):
     receipt = Receipt.objects.select_for_update().get(pk=receipt.pk)
@@ -333,9 +386,12 @@ def process_receipt_unpost(receipt: Receipt):
         raise ValueError(f"Приход №{receipt.number} не проведён.")
 
     items = list(receipt.items.order_by("pk"))
-    _lock_products(items)
+    products = _lock_products(items)
     lots = {
-        lot.receipt_item_id: lot for lot in StockLot.objects.select_for_update().filter(receipt_item__receipt=receipt)
+        lot.receipt_item_id: lot
+        for lot in StockLot.objects.select_for_update()
+        .select_related("receipt_item", "balance")
+        .filter(receipt_item__receipt=receipt)
     }
     balances = {}
     for item in items:
@@ -348,6 +404,7 @@ def process_receipt_unpost(receipt: Receipt):
             balances[item.product_id] = _get_balance(item.product_id, receipt.warehouse_id)
         balances[item.product_id].quantity -= item.quantity
 
+    _restore_receipt_prices(receipt, products, lots)
     StockBalance.objects.bulk_update(balances.values(), ["quantity"])
     StockLot.objects.filter(pk__in=[lot.pk for lot in lots.values()]).delete()
     Transaction.objects.filter(receipt=receipt).delete()

@@ -2,10 +2,11 @@ import json
 from urllib.parse import urlencode
 
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required
+from django.contrib.auth.decorators import login_required, permission_required
+from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError
 from django.db.models import Q
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
@@ -13,7 +14,7 @@ from rest_framework.generics import get_object_or_404
 
 from ..exceptions import ExcelImportError
 from ..forms import CategoryForm, ProductEditForm, ProductForm
-from ..models import Category, Product, Supplier, Transaction, Warehouse
+from ..models import Category, Product, Receipt, Sale, Supplier, Transaction, Warehouse
 from ..navigation import return_destination, url_with_return, with_query_parameter
 from ..services import import_products_from_excel, select_warehouse
 
@@ -109,6 +110,7 @@ def product_detail(request, pk):
 
 
 @login_required
+@permission_required("inventory.change_product", raise_exception=True)
 def product_edit(request, pk):
     product = get_object_or_404(Product, pk=pk)
     detail_url = reverse("product_detail", kwargs={"pk": product.pk})
@@ -125,6 +127,7 @@ def product_edit(request, pk):
 
 
 @login_required
+@permission_required("inventory.add_product", raise_exception=True)
 def product_create(request):
     next_name = request.GET.get("next", "products_catalog")
     selected_products = request.GET.getlist("products")
@@ -182,6 +185,7 @@ def product_create(request):
 
 
 @login_required
+@permission_required("inventory.add_category", raise_exception=True)
 def category_create(request):
     next_name = request.GET.get("next", "products_catalog")
     selected_products = request.GET.getlist("products")
@@ -223,21 +227,36 @@ def category_create(request):
 @login_required
 def product_picker(request):
     query = request.GET.get("q", "")
-    target = request.GET.get("target", "receipt")
+    target = "sale" if request.GET.get("target") == "sale" else "receipt"
+    document_id = request.GET.get("document", "")
+    if document_id:
+        if not request.user.has_perm(f"inventory.change_{target}"):
+            raise PermissionDenied
+        if not document_id.isascii() or not document_id.isdecimal() or len(document_id) > 19:
+            raise Http404
+        model = Sale if target == "sale" else Receipt
+        document = get_object_or_404(model, pk=document_id, posted=False)
+        destination = reverse(f"{target}_edit", kwargs={"pk": document.pk})
+    else:
+        destination = reverse(f"{target}_create")
     category_id = request.GET.get("category")
     customer_id = request.POST.get("customer") or request.GET.get("customer")
     supplier_id = request.POST.get("supplier") or request.GET.get("supplier")
     warehouse_id = request.POST.get("warehouse") or request.GET.get("warehouse", "")
     selected_existing = request.GET.getlist("selected")
     selected_from_products = request.GET.getlist("products")
-    selected_ids = {int(x) for x in (selected_existing + selected_from_products) if x.isdigit()}
+    selected_ids = {
+        int(value)
+        for value in selected_existing + selected_from_products
+        if value.isascii() and value.isdecimal() and len(value) <= 19
+    }
     warehouse = select_warehouse(warehouse_id)
     warehouse_id = warehouse.id if warehouse else None
 
     products = Product.objects.with_balances(warehouse_id).select_related("category", "supplier")
     if query:
         products = products.filter(name__icontains=query)
-    if category_id:
+    if category_id and category_id.isascii() and category_id.isdecimal() and len(category_id) <= 19:
         products = products.filter(category_id=category_id)
     if request.method == "POST":
         # Товары, выбранные на текущей странице
@@ -247,7 +266,7 @@ def product_picker(request):
         if request.POST.get("selection_complete") != "1":
             all_products = selected_existing + selected_from_products + selected
         # Только ID
-        all_products = [x for x in all_products if x.isdigit()]
+        all_products = [value for value in all_products if value.isascii() and value.isdecimal() and len(value) <= 19]
         # Убираем дубли
         all_products = list(dict.fromkeys(all_products))
         params = [("products", product_id) for product_id in all_products]
@@ -255,21 +274,24 @@ def product_picker(request):
             params.append(("target", target))
         if warehouse_id:
             params.append(("warehouse", str(warehouse_id)))
-        supplier_id = request.POST.get("supplier")
         if supplier_id:
             params.append(("supplier", supplier_id))
-        customer_id = request.POST.get("customer")
-
         if customer_id:
             params.append(("customer", customer_id))
-        if target == "sale":
-            url = reverse("sale_create")
-        else:
-            url = reverse("receipt_create")
+        if document_id:
+            for product_id in all_products:
+                key = f"quantity_{product_id}"
+                quantity = request.POST.get(key, "")
+                if quantity.isascii() and quantity.isdecimal() and len(quantity) <= 10:
+                    params.append((key, quantity))
+            params.append(("picker_return", "1"))
+            back_url = return_destination(
+                request, "", "movement_report", "home", "dashboard", "customer_detail", "product_detail"
+            )
+            if back_url:
+                params.append(("return_to", back_url))
 
-        if params:
-            url += "?" + urlencode(params)
-        return redirect(url)
+        return redirect(destination + "?" + urlencode(params))
 
     categories = Category.objects.all()
 
@@ -291,6 +313,7 @@ def product_picker(request):
             "categories": categories,
             "selected_ids": selected_ids,
             "target": target,
+            "document_id": document_id,
             "customer_id": customer_id,
             "supplier_id": supplier_id,
             "warehouse_id": warehouse_id,
@@ -301,6 +324,7 @@ def product_picker(request):
 
 
 @login_required
+@permission_required("inventory.add_product", raise_exception=True)
 def upload_products(request):
     if request.method == "POST" and request.FILES.get("file"):
         file = request.FILES["file"]
@@ -312,7 +336,11 @@ def upload_products(request):
 
         try:
             # ВЫЗЫВАЕМ СЕРВИС: передаем файл и получаем результат
-            success_count, skip_count = import_products_from_excel(file)
+            success_count, skip_count = import_products_from_excel(
+                file,
+                allow_new_categories=request.user.has_perm("inventory.add_category"),
+                allow_new_suppliers=request.user.has_perm("inventory.add_supplier"),
+            )
 
             messages.success(
                 request,
@@ -331,6 +359,7 @@ def upload_products(request):
 
 @login_required
 @require_POST
+@permission_required("inventory.change_product", raise_exception=True)
 def update_product_category(request):
     try:
         data = json.loads(request.body)

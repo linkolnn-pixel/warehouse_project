@@ -506,7 +506,7 @@ select.column-filter {
             Товары
         </h1>
         <div class="products-header-actions">
-            {% if request.GET.target == 'receipt' %}
+            {% if target == 'receipt' and perms.inventory.add_product %}
 
                 <a
                     href="{% url 'upload_products' %}"
@@ -570,7 +570,7 @@ select.column-filter {
         <input
             type="hidden"
             name="target"
-            value="{{ request.GET.target }}"
+            value="{{ target }}"
         >
         <!--
             Сюда JavaScript положит
@@ -835,7 +835,8 @@ $(function () {
        ========================================================= */
 
     const targetParam = "{{ target|escapejs }}";
-    const STORAGE_KEY = "picker_quantities_" + targetParam;
+    const documentId = "{{ document_id|escapejs }}";
+    const STORAGE_KEY = "picker_quantities_" + targetParam + (documentId ? "_" + documentId : "");
     const urlParams = new URLSearchParams(window.location.search);
 
     let storedQuantities = {};
