@@ -345,6 +345,7 @@ document.addEventListener("DOMContentLoaded", function () {
        ПРОВЕРКА ОСТАТКОВ В СТРОКЕ
        ========================================== */
     function validateRowStock(row) {
+         const productInput = row.querySelector('input[name$="-product"]');
         const quantityInput = row.querySelector('input[name$="-quantity"]');
         const balanceInput = row.querySelector('input[name$="-balance"]');
         const errorElement = row.querySelector(".stock-error");
@@ -357,20 +358,11 @@ document.addEventListener("DOMContentLoaded", function () {
             quantityInput.value = 1;
         }
 
-        if (!balanceInput) return;
-
-        const balance = parseInt(balanceInput.value || 0, 10);
-
-        if (value > balance) {
-            quantityInput.classList.add("is-invalid");
-            if (errorElement) {
-                errorElement.textContent = "Недостаточно товара. Доступно: " + balance;
-            }
-        } else {
-            quantityInput.classList.remove("is-invalid");
-            if (errorElement) {
-                errorElement.textContent = "";
-            }
+        const balance = parseInt(balanceInput?.value || 0, 10);
+        const insufficientStock = Boolean(productInput?.value && balanceInput && value > balance);
+        quantityInput.classList.toggle("is-invalid", insufficientStock);
+        if (errorElement) {
+            errorElement.textContent = insufficientStock ? "Недостаточно товара. Доступно: " + balance : "";
         }
     }
 
