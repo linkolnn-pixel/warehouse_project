@@ -2,16 +2,28 @@ from collections import OrderedDict
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
+from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.shortcuts import redirect, render
+from django.db.models import Q
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
-from rest_framework.generics import get_object_or_404
 
-from inventory.models import Category, Product, Receipt, Sale, Transaction, Warehouse
+from inventory.models import Product, Receipt, Sale, Transaction, Warehouse
 from inventory.navigation import return_destination
 from inventory.services import select_warehouse
+
+STOCK_COLUMNS = {
+    "name": "Наименование",
+    "brand": "Бренд",
+    "balance": "Остаток",
+    "cost_price": "Закупка",
+    "sale_price": "Продажа",
+    "profit_per_unit": "Прибыль",
+    "internal_code": "Код",
+    "sku": "Артикул",
+}
 
 
 @login_required
@@ -19,7 +31,6 @@ def stock_management_view(request):
     warehouse_selection = request.GET.get("warehouse", "")
     all_warehouses = warehouse_selection == "all"
     warehouse = None if all_warehouses else select_warehouse(warehouse_selection)
-    categories = Category.objects.all()
     warehouses = Warehouse.objects.all()
 
     brands = (
@@ -31,17 +42,13 @@ def stock_management_view(request):
     )
 
     warehouse_id = warehouse.id if warehouse else None
-    products = (
-        Product.objects.with_balances(warehouse_id, all_warehouses=all_warehouses)
-        .select_related("category")
-        .order_by("name")
-    )
+    products = Product.objects.with_balances(warehouse_id, all_warehouses=all_warehouses)
 
     total_quantity = 0
     total_cost = 0
     total_retail = 0
 
-    for p in products:
+    for p in products.iterator():
         balance = p.balance or 0
         if balance > 0:
             if p.name.strip().casefold() != "пакет":
@@ -51,9 +58,21 @@ def stock_management_view(request):
 
     total_profit = total_retail - total_cost
 
-    paginator = Paginator(products, 100)
-    page_number = request.GET.get("page")
-    page_obj = paginator.get_page(page_number)
+    query = request.GET.get("q", "").strip()
+    brand = request.GET.get("brand", "")
+    in_stock = request.GET.get("in_stock") == "1"
+    if query:
+        products = products.filter(
+            Q(name__icontains=query) | Q(sku__icontains=query) | Q(internal_code__icontains=query)
+        )
+    if brand:
+        products = products.filter(brand=brand)
+    if in_stock:
+        products = products.filter(balance__gt=0)
+    sort = request.GET.get("sort", "name")
+    if sort.removeprefix("-") not in STOCK_COLUMNS:
+        sort = "name"
+    page_obj = Paginator(products.order_by(sort, "pk"), 50).get_page(request.GET.get("page"))
 
     return render(
         request,
@@ -65,8 +84,12 @@ def stock_management_view(request):
             "warehouse": warehouse,
             "all_warehouses": all_warehouses,
             "warehouses": warehouses,
-            "categories": categories,
             "brands": brands,
+            "query": query,
+            "brand": brand,
+            "in_stock": in_stock,
+            "columns": STOCK_COLUMNS,
+            "sort": sort,
             "total_quantity": total_quantity,
             "total_cost": total_cost,
             "total_retail": total_retail,
@@ -77,17 +100,36 @@ def stock_management_view(request):
 
 @login_required
 def movement_report(request):
+    allowed_types = {
+        op
+        for op, permission in (("IN", "inventory.view_receipt"), ("OUT", "inventory.view_sale"))
+        if request.user.has_perm(permission)
+    }
+    if not allowed_types:
+        raise PermissionDenied
+
     op_type = request.GET.get("type")
+    if op_type in {"IN", "OUT"}:
+        allowed_types.intersection_update({op_type})
+
     if request.GET.get("status") == "draft":
         docs = []
-        if op_type != "OUT":
-            docs += list(Receipt.objects.filter(posted=False))
-        if op_type != "IN":
-            docs += list(Sale.objects.filter(posted=False))
+        if "IN" in allowed_types:
+            docs.extend(
+                Receipt.objects.filter(posted=False)
+                .select_related("warehouse", "supplier")
+                .prefetch_related("items__product")
+            )
+        if "OUT" in allowed_types:
+            docs.extend(
+                Sale.objects.filter(posted=False)
+                .select_related("warehouse", "customer")
+                .prefetch_related("items__product")
+            )
 
         documents = [
             {
-                "key": f"draft_{d.id}",
+                "key": f"draft_{d._meta.model_name}_{d.pk}",
                 "date": d.date,
                 "type": "IN" if isinstance(d, Receipt) else "OUT",
                 "warehouse": d.warehouse,
@@ -109,8 +151,12 @@ def movement_report(request):
         "sale__customer",
     ).order_by("-date", "-id")
 
-    if op_type in ["IN", "OUT"]:
-        transactions = transactions.filter(type=op_type)
+    if allowed_types == {"IN"}:
+        transactions = transactions.filter(Q(receipt__isnull=False) | Q(sale__isnull=True, type="IN"))
+    elif allowed_types == {"OUT"}:
+        transactions = transactions.filter(Q(sale__isnull=False) | Q(type="OUT"), receipt__isnull=True)
+    elif not allowed_types:
+        transactions = transactions.none()
 
     grouped_docs = OrderedDict()
 

@@ -14,6 +14,7 @@ from inventory.exceptions import (
     EmptyDocumentError,
     ExcelImportError,
     InsufficientStockError,
+    InventoryError,
 )
 from inventory.models import (
     Category,
@@ -24,6 +25,7 @@ from inventory.models import (
     Sale,
     SaleItem,
     StockAllocation,
+    StockBalance,
     StockLot,
     Supplier,
     Transaction,
@@ -282,6 +284,8 @@ class FIFOStockTests(TestCase):
         self.assertEqual(self.product.get_balance(self.warehouse), 3)
 
     def test_legacy_sale_keeps_saved_cost_and_returns_stock_at_that_cost(self):
+        balance = StockBalance.objects.create(product=self.product, warehouse=self.warehouse, quantity=1)
+        other_lot = StockLot.objects.create(balance=balance, remaining_quantity=1, remaining_cost=20)
         sale = Sale.objects.create(warehouse=self.warehouse, delivery_expense=1, posted=True)
         item = SaleItem.objects.create(sale=sale, product=self.product, quantity=2, sale_price=30, cost_price=8)
         self.assertEqual(item.total_cost, Decimal("16"))
@@ -289,10 +293,18 @@ class FIFOStockTests(TestCase):
 
         process_sale_unpost(sale)
 
-        restored = StockLot.objects.get(balance__warehouse=self.warehouse)
+        restored = StockLot.objects.get(legacy_sale_item=item)
         self.assertEqual(restored.remaining_quantity, 2)
         self.assertEqual(restored.remaining_cost, Decimal("16"))
-        self.assertEqual(self.product.get_balance(self.warehouse), 2)
+        self.assertEqual(self.product.get_balance(self.warehouse), 3)
+
+        process_sale_post(sale)
+
+        self.assertEqual(sale.net_profit, Decimal("43"))
+        self.assertEqual(StockAllocation.objects.get(sale_item=item).lot_id, restored.pk)
+        other_lot.refresh_from_db()
+        self.assertEqual(other_lot.remaining_cost, 20)
+        self.assertEqual(self.product.get_balance(self.warehouse), 1)
 
     def test_canceling_an_older_receipt_preserves_current_prices_and_relinks_history(self):
         Product.objects.filter(pk=self.product.pk).update(cost_price=5, sale_price=15)
@@ -330,9 +342,11 @@ class InventoryWorkflowTests(TestCase):
                     "add_sale",
                     "change_sale",
                     "delete_sale",
+                    "view_sale",
                     "add_receipt",
                     "change_receipt",
                     "delete_receipt",
+                    "view_receipt",
                 ],
             )
         )
@@ -423,6 +437,120 @@ class InventoryWorkflowTests(TestCase):
         self.assertEqual(response.json()["items"][0]["quantity"], 3)
         self.assertEqual(sale.items.get().quantity, 3)
 
+    def test_api_keeps_legacy_sale_item_when_the_same_items_are_sent_again(self):
+        sale = Sale.objects.create(warehouse=self.warehouse, posted=True)
+        line = SaleItem.objects.create(sale=sale, product=self.product, quantity=1, sale_price=20, cost_price=8)
+        process_sale_unpost(sale)
+        url = f"/api/sales/{sale.pk}/"
+        update = self.client.patch(
+            url,
+            {"items": [{"product": self.product.pk, "quantity": 1, "sale_price": "20.00"}]},
+            content_type="application/json",
+        )
+        self.assertEqual(update.status_code, 200)
+        self.assertEqual(sale.items.get().pk, line.pk)
+        self.assertTrue(StockLot.objects.filter(legacy_sale_item=line).exists())
+
+    def test_receipt_api_omitted_retail_price_keeps_current_product_price(self):
+        Product.objects.filter(pk=self.product.pk).update(sale_price=25)
+        row = {"product": self.product.pk, "quantity": 1, "cost_price": "10.00"}
+        payload = {"warehouse": self.warehouse.pk, "items": [row]}
+        draft = self.client.post("/api/receipts/", payload, content_type="application/json")
+        self.assertEqual(draft.status_code, 201)
+        self.assertIsNone(draft.json()["items"][0]["sale_price"])
+        url = f"/api/receipts/{draft.json()['id']}/"
+        for item in ({**row, "sale_price": "0.00"}, row):
+            updated = self.client.patch(url, {"items": [item]}, content_type="application/json")
+            self.assertEqual(updated.status_code, 200)
+            self.assertEqual(updated.json()["items"][0]["sale_price"], item.get("sale_price"))
+
+        later = self._receipt()
+        later.items.update(sale_price=40)
+        process_receipt_post(later)
+        self.assertEqual(self.client.post(url + "post/").status_code, 200)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.sale_price, 40)
+        process_receipt_unpost(later)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.sale_price, 25)
+
+    def test_negative_receipt_amounts_are_rejected(self):
+        row = {"product": self.product.pk, "quantity": 1, "cost_price": "10.00", "sale_price": "20.00"}
+        for payload in (
+            {"items": [row], "delivery_cost": "-0.01"},
+            {"items": [{**row, "cost_price": "-0.01"}]},
+            {"items": [{**row, "sale_price": "-0.01"}]},
+        ):
+            with self.subTest(payload=payload):
+                response = self.client.post(
+                    "/api/receipts/", {"warehouse": self.warehouse.pk, **payload}, content_type="application/json"
+                )
+                self.assertEqual(response.status_code, 400)
+        self.assertFalse(Receipt.objects.exists())
+        receipt = self._receipt()
+        receipt.items.update(cost_price=-1)
+        with self.assertRaises(InventoryError):
+            process_receipt_post(receipt)
+        self.assertFalse(StockLot.objects.exists())
+
+    def test_api_and_web_document_details_require_view_permissions(self):
+        receipt = self._receipt()
+        sale = Sale.objects.create(warehouse=self.warehouse)
+        self.client.force_login(self.reader)
+        for target, document in (("receipt", receipt), ("sale", sale)):
+            with self.subTest(target=target):
+                list_url = f"/api/{target}s/"
+                detail_url = f"{list_url}{document.pk}/"
+                web_url = reverse(f"{target}_detail", args=[document.pk])
+                for url in (list_url, detail_url, web_url):
+                    self.assertEqual(self.client.get(url).status_code, 403)
+                    self.assertEqual(self.client.head(url).status_code, 403)
+                self.reader.user_permissions.add(Permission.objects.get(codename=f"view_{target}"))
+                self.assertEqual(self.client.get(web_url).status_code, 200)
+                self.assertEqual(self.client.get(detail_url).status_code, 200)
+                self.assertEqual(self.client.head(list_url).status_code, 200)
+
+    def test_movement_report_filters_posted_and_draft_operations_by_view_permissions(self):
+        receipt = self._receipt()
+        process_receipt_post(receipt)
+        sale = Sale.objects.create(warehouse=self.warehouse, customer=self.customer)
+        SaleItem.objects.create(sale=sale, product=self.product, quantity=1, sale_price=20)
+        process_sale_post(sale)
+        self._receipt()
+        Sale.objects.create(warehouse=self.warehouse, customer=self.customer)
+
+        self.client.force_login(self.reader)
+        url = reverse("movement_report")
+        for params in ({}, {"status": "draft"}):
+            self.assertEqual(self.client.get(url, params).status_code, 403)
+
+        for codenames, allowed in (
+            (["view_receipt"], {"IN"}),
+            (["view_sale"], {"OUT"}),
+            (["view_receipt", "view_sale"], {"IN", "OUT"}),
+        ):
+            self.reader.user_permissions.set(Permission.objects.filter(codename__in=codenames))
+            for params in ({}, {"status": "draft"}):
+                for requested in ("", "IN", "OUT"):
+                    with self.subTest(codenames=codenames, params=params, requested=requested):
+                        response = self.client.get(url, {**params, "type": requested})
+                        self.assertEqual(response.status_code, 200)
+                        expected = allowed & {requested} if requested else allowed
+                        self.assertCountEqual([doc["type"] for doc in response.context["documents"]], expected)
+
+    def test_receipt_and_sale_drafts_with_the_same_id_have_unique_report_keys(self):
+        receipt = self._receipt()
+        sale = Sale.objects.create(pk=receipt.pk, warehouse=self.warehouse, customer=self.customer)
+
+        response = self.client.get(reverse("movement_report"), {"status": "draft"})
+
+        self.assertCountEqual(
+            [doc["key"] for doc in response.context["documents"]],
+            [f"draft_receipt_{receipt.pk}", f"draft_sale_{sale.pk}"],
+        )
+        self.assertContains(response, f'id="doc-draft_receipt_{receipt.pk}"', count=1)
+        self.assertContains(response, f'id="doc-draft_sale_{sale.pk}"', count=1)
+
     def test_invalid_receipt_keeps_form_errors_without_saving_empty_draft(self):
         data = {
             "date": timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
@@ -456,7 +584,7 @@ class InventoryWorkflowTests(TestCase):
             Permission.objects.get(content_type__app_label="inventory", codename="add_receipt")
         )
         self.client.force_login(creator)
-        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.assertRedirects(self.client.post(url, data), reverse("stock_management"))
         self.assertFalse(Receipt.objects.latest("pk").posted)
         self.assertEqual(self.product.get_balance(self.warehouse), 1)
 
@@ -525,6 +653,24 @@ class InventoryWorkflowTests(TestCase):
                 row = list(response.context["products"])[0]
                 self.assertEqual((row.balance, row.stock_cost), (quantity, cost))
                 self.assertEqual((response.context["total_quantity"], response.context["total_cost"]), (quantity, cost))
+
+    def test_stock_search_and_sort_apply_to_full_catalog_before_pagination(self):
+        Product.objects.bulk_create([Product(name=f"Batch {i:03d}", internal_code=f"batch-{i}") for i in range(101)])
+        last = Product.objects.create(name="Unique item", brand="Brand", sku="needle")
+        receipt = self._receipt(self.other_warehouse)
+        receipt.items.update(product=last)
+        process_receipt_post(receipt)
+        url = reverse("stock_management")
+        first_page = self.client.get(url, {"warehouse": self.other_warehouse.pk})
+        self.assertNotContains(first_page, last.name)
+        self.assertContains(first_page, f"warehouse={self.other_warehouse.pk}&amp;page=2")
+
+        filtered = self.client.get(
+            url, {"warehouse": self.other_warehouse.pk, "q": "needle", "brand": "Brand", "in_stock": "1"}
+        )
+        self.assertEqual([row.pk for row in filtered.context["products"]], [last.pk])
+        ordered = self.client.get(url, {"warehouse": self.other_warehouse.pk, "sort": "-balance"})
+        self.assertEqual(ordered.context["products"][0].pk, last.pk)
 
     def test_picker_adds_items_to_existing_sale_and_receipt_drafts(self):
         receipt = self._receipt()

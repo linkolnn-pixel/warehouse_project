@@ -1,6 +1,7 @@
 import re
 
 from django.core.exceptions import ValidationError
+from django.core.validators import MinValueValidator
 from django.db import models, transaction
 from django.utils import timezone
 from django.utils.text import slugify
@@ -328,7 +329,9 @@ class DocumentMixin(models.Model):
 class Receipt(DocumentMixin):
     warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT)
     supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, null=True)
-    delivery_cost = models.DecimalField(max_digits=10, decimal_places=2, default=0, verbose_name="Стоимость доставки")
+    delivery_cost = models.DecimalField(
+        max_digits=10, decimal_places=2, default=0, validators=[MinValueValidator(0)], verbose_name="Стоимость доставки"
+    )
 
     def __str__(self):
         return f"Приход №{self.number}"
@@ -343,8 +346,10 @@ class ReceiptItem(models.Model):
     receipt = models.ForeignKey(Receipt, related_name="items", on_delete=models.CASCADE)
     product = models.ForeignKey(Product, on_delete=models.PROTECT)
     quantity = models.PositiveIntegerField()
-    cost_price = models.DecimalField(max_digits=10, decimal_places=2)
-    sale_price = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    cost_price = models.DecimalField(max_digits=10, decimal_places=2, validators=[MinValueValidator(0)])
+    sale_price = models.DecimalField(
+        max_digits=10, decimal_places=2, default=0, null=True, blank=True, validators=[MinValueValidator(0)]
+    )
 
     @property
     def total_cost(self):
@@ -352,7 +357,7 @@ class ReceiptItem(models.Model):
 
     @property
     def total_sale(self):
-        return self.quantity * self.sale_price
+        return self.quantity * (self.sale_price or 0)
 
 
 class Sale(DocumentMixin):
@@ -405,6 +410,8 @@ class StockLot(models.Model):
     remaining_cost = models.DecimalField(max_digits=20, decimal_places=2)
     previous_cost_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, editable=False)
     previous_sale_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, editable=False)
+    legacy_sale_item = models.OneToOneField(SaleItem, on_delete=models.SET_NULL, null=True, editable=False)
+    legacy_sale_quantity = models.PositiveIntegerField(null=True, editable=False)
 
 
 class StockAllocation(models.Model):

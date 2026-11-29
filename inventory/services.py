@@ -274,9 +274,13 @@ def process_receipt_post(receipt: Receipt) -> Receipt:
     items = list(receipt.items.select_related("product").order_by("pk"))
     if not items:
         raise EmptyDocumentError()
+    if receipt.delivery_cost < 0:
+        raise InventoryError("Стоимость доставки прихода не может быть отрицательной.")
     for item in items:
         if item.quantity <= 0:
             raise InvalidQuantityError(item.product.name)
+        if item.cost_price < 0 or (item.sale_price is not None and item.sale_price < 0):
+            raise InventoryError(f"Цены товара «{item.product.name}» не могут быть отрицательными.")
 
     products = _lock_products(items)
     total_goods = sum(item.total_cost for item in items)
@@ -313,7 +317,8 @@ def process_receipt_post(receipt: Receipt) -> Receipt:
         )
         balance.quantity += item.quantity
         product.cost_price = item.cost_price
-        product.sale_price = item.sale_price
+        if item.sale_price is not None:
+            product.sale_price = item.sale_price
         movements.append(
             Transaction(
                 date=receipt.date,
@@ -341,42 +346,46 @@ def _restore_receipt_prices(receipt, products, lots):
         by_product.setdefault(lot.balance.product_id, []).append(lot)
 
     for product_id, canceled in by_product.items():
-        first, last = canceled[0], canceled[-1]
         other_lots = StockLot.objects.filter(
             balance__product_id=product_id, receipt_item__receipt__posted=True
         ).select_related("receipt_item")
-        newer = other_lots.filter(pk__gt=last.pk).order_by("pk").first()
+        previous_items = ReceiptItem.objects.filter(
+            product_id=product_id, receipt__posted=True, receipt__date__lte=receipt.date, stocklot__isnull=True
+        ).exclude(receipt=receipt)
+        product = products[product_id]
+        _restore_receipt_price(product, "cost_price", canceled, other_lots, previous_items)
+        _restore_receipt_price(
+            product,
+            "sale_price",
+            [lot for lot in canceled if lot.receipt_item.sale_price is not None],
+            other_lots.filter(receipt_item__sale_price__isnull=False),
+            previous_items.filter(sale_price__isnull=False),
+        )
 
-        previous_cost = first.previous_cost_price
-        previous_sale = first.previous_sale_price
-        if previous_cost is None or previous_sale is None:
-            # Lots created before price snapshots can use an earlier posted receipt when one exists.
-            older = other_lots.filter(pk__lt=first.pk).order_by("-pk").first()
-            previous_item = (
-                older.receipt_item
-                if older
-                else ReceiptItem.objects.filter(
-                    product_id=product_id, receipt__posted=True, receipt__date__lte=receipt.date, stocklot__isnull=True
-                )
-                .exclude(receipt=receipt)
-                .order_by("-receipt__date", "-receipt_id", "-pk")
-                .first()
-            )
-            if previous_item is not None:
-                previous_cost = previous_item.cost_price if previous_cost is None else previous_cost
-                previous_sale = previous_item.sale_price if previous_sale is None else previous_sale
 
-        target = newer if newer is not None else products[product_id]
-        # Preserve later receipts and manual edits, and keep the rollback chain intact.
-        updates = []
-        for field, previous in (("cost_price", previous_cost), ("sale_price", previous_sale)):
-            target_field = f"previous_{field}" if newer is not None else field
-            if getattr(target, target_field) == getattr(last.receipt_item, field):
-                if previous is not None or newer is not None:
-                    setattr(target, target_field, previous)
-                    updates.append(target_field)
-        if updates:
-            target.save(update_fields=updates)
+def _restore_receipt_price(product, field, canceled, other_lots, previous_items):
+    if not canceled:
+        return
+    first, last = canceled[0], canceled[-1]
+    previous_field = f"previous_{field}"
+    newer = other_lots.filter(pk__gt=last.pk).order_by("pk").first()
+    target = newer if newer is not None else product
+    target_field = previous_field if newer is not None else field
+    if getattr(target, target_field) != getattr(last.receipt_item, field):
+        return
+
+    previous = getattr(first, previous_field)
+    if previous is None:
+        # Lots created before price snapshots can use an earlier posted receipt.
+        older = other_lots.filter(pk__lt=first.pk).order_by("-pk").first()
+        previous_item = (
+            older.receipt_item if older else previous_items.order_by("-receipt__date", "-receipt_id", "-pk").first()
+        )
+        if previous_item is not None:
+            previous = getattr(previous_item, field)
+    if previous is not None or newer is not None:
+        setattr(target, target_field, previous)
+        target.save(update_fields=[target_field])
 
 
 @transaction.atomic
@@ -462,7 +471,17 @@ def process_sale_post(sale: Sale) -> Sale:
     allocations = []
     movements = []
     for item in items:
-        consumed = _allocate_fifo(item, lots_by_product[item.product_id])
+        lots = lots_by_product[item.product_id]
+        returned = next(
+            (
+                lot
+                for lot in lots
+                if lot.legacy_sale_item_id == item.pk
+                and lot.legacy_sale_quantity == lot.remaining_quantity == item.quantity
+            ),
+            None,
+        )
+        consumed = _allocate_fifo(item, [returned] if returned else lots)
         item.fifo_cost = sum(allocation.cost for allocation in consumed)
         item.cost_price = _money(item.fifo_cost / item.quantity)
         allocations.extend(consumed)
@@ -520,6 +539,8 @@ def process_sale_unpost(sale: Sale):
                         balance=balance,
                         remaining_quantity=sellable,
                         remaining_cost=_money(sellable * item.cost_price),
+                        legacy_sale_item=item,
+                        legacy_sale_quantity=item.quantity,
                     )
                 )
         else:
