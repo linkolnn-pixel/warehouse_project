@@ -2,7 +2,8 @@ from decimal import Decimal
 from urllib.parse import urlencode
 
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required
+from django.contrib.auth.decorators import login_required, permission_required
+from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError
 from django.db.models import DecimalField, F, Sum
 from django.db.models.functions import Coalesce
@@ -17,6 +18,7 @@ from inventory.navigation import return_destination, url_with_return, with_query
 
 
 @login_required
+@permission_required("inventory.add_supplier", raise_exception=True)
 def supplier_create(request):
     next_name = request.GET.get("next", "products_catalog")
     selected_products = request.GET.getlist("products")
@@ -62,6 +64,7 @@ def supplier_create(request):
 
 
 @login_required
+@permission_required("inventory.add_customer", raise_exception=True)
 def customer_create(request):
     next_name = request.GET.get("next", "sale_create")
     selected_products = request.GET.getlist("products")
@@ -112,6 +115,8 @@ def customer_detail(request, pk):
 
     # Обработка сохранения данных из модального окна
     if request.method == "POST":
+        if not request.user.has_perm("inventory.change_customer"):
+            raise PermissionDenied
         customer.first_name = request.POST.get("first_name", customer.first_name)
         customer.last_name = request.POST.get("last_name", customer.last_name)
         customer.phone = request.POST.get("phone", customer.phone)
@@ -156,6 +161,7 @@ def customer_detail(request, pk):
 
 @login_required
 @require_POST
+@permission_required("inventory.add_supplier", raise_exception=True)
 def api_supplier_create(request):
     company_name = request.POST.get("company_name")
     inn = request.POST.get("inn", "")
@@ -169,6 +175,7 @@ def api_supplier_create(request):
 
 @login_required
 @require_POST
+@permission_required("inventory.add_customer", raise_exception=True)
 def api_customer_create(request):
     first_name = request.POST.get("first_name", "").strip()
     last_name = request.POST.get("last_name", "").strip()

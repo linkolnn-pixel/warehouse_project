@@ -550,6 +550,9 @@ select.column-filter {
         id="products-form"
     >
         {% csrf_token %}
+        {% if warehouse_id %}
+            <input type="hidden" name="warehouse" value="{{ warehouse_id }}">
+        {% endif %}
         {% if request.GET.customer or customer_id %}
             <input
                 type="hidden"

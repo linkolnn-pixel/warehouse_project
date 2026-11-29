@@ -1,12 +1,16 @@
 from collections import OrderedDict
 
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required
+from django.contrib.auth.decorators import login_required, permission_required
 from django.core.paginator import Paginator
+from django.db import transaction
 from django.shortcuts import redirect, render
+from django.urls import reverse
+from django.views.decorators.http import require_POST
 from rest_framework.generics import get_object_or_404
 
 from inventory.models import Category, Product, Receipt, Sale, Transaction, Warehouse
+from inventory.navigation import return_destination
 
 
 @login_required
@@ -163,23 +167,28 @@ def movement_report(request):
 
 
 @login_required
+@require_POST
+@permission_required("inventory.delete_receipt", raise_exception=True)
+@transaction.atomic
 def receipt_delete(request, pk):
-    receipt = get_object_or_404(Receipt, pk=pk)
+    receipt = get_object_or_404(Receipt.objects.select_for_update(), pk=pk)
     if not receipt.posted:
         receipt.delete()
         messages.success(request, f"Черновик прихода №{receipt.number} удален.")
     else:
         messages.error(request, "Нельзя удалить проведенный приход!")
-    # Возвращаемся на предыдущую страницу
-    return redirect(request.META.get("HTTP_REFERER", "stock_management"))
+    return redirect(return_destination(request, reverse("movement_report"), "movement_report", "stock_management"))
 
 
 @login_required
+@require_POST
+@permission_required("inventory.delete_sale", raise_exception=True)
+@transaction.atomic
 def sale_delete(request, pk):
-    sale = get_object_or_404(Sale, pk=pk)
+    sale = get_object_or_404(Sale.objects.select_for_update(), pk=pk)
     if not sale.posted:
         sale.delete()
         messages.success(request, f"Черновик продажи №{sale.number} удален.")
     else:
         messages.error(request, "Нельзя удалить проведенную продажу!")
-    return redirect(request.META.get("HTTP_REFERER", "stock_management"))
+    return redirect(return_destination(request, reverse("movement_report"), "movement_report", "stock_management"))

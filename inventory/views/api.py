@@ -1,6 +1,8 @@
+from django.db import transaction
 from django.db.models import Q
-from rest_framework import status, viewsets
+from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
@@ -16,6 +18,44 @@ from inventory.serializers import (
     WarehouseStockSerializer,
 )
 from inventory.services import process_receipt_post, process_sale_post
+
+
+class PostedDocumentConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "Проведённый документ нельзя изменить или удалить."
+
+
+class DocumentPostingPermission(permissions.DjangoModelPermissions):
+    perms_map = {
+        **permissions.DjangoModelPermissions.perms_map,
+        "POST": ["%(app_label)s.change_%(model_name)s"],
+    }
+
+
+class DraftDocumentViewSet(ModelViewSet):
+    permission_classes = [permissions.DjangoModelPermissions]
+
+    def get_object(self):
+        if self.action in {"update", "partial_update", "destroy"}:
+            document = super().get_object()
+            if document.posted:
+                raise PostedDocumentConflict()
+            return document
+        return super().get_object()
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.action in {"update", "partial_update", "destroy"}:
+            return queryset.select_for_update(of=("self",))
+        return queryset
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        return super().destroy(request, *args, **kwargs)
 
 
 class ProductViewSet(ReadOnlyModelViewSet):
@@ -70,7 +110,7 @@ class WarehouseViewSet(ReadOnlyModelViewSet):
         return Response(serializer.data)
 
 
-class ReceiptViewSet(ModelViewSet):
+class ReceiptViewSet(DraftDocumentViewSet):
     queryset = (
         Receipt.objects.select_related(
             "warehouse",
@@ -82,12 +122,12 @@ class ReceiptViewSet(ModelViewSet):
 
     serializer_class = ReceiptSerializer
 
-    @action(detail=True, methods=["post"], url_path="post")
+    @action(detail=True, methods=["post"], url_path="post", permission_classes=[DocumentPostingPermission])
     def post_receipt(self, request, pk=None):
         receipt = self.get_object()
 
         try:
-            process_receipt_post(receipt)
+            receipt = process_receipt_post(receipt)
 
         except InventoryError as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
@@ -98,11 +138,12 @@ class ReceiptViewSet(ModelViewSet):
         )
 
 
-class SaleViewSet(ModelViewSet):
+class SaleViewSet(DraftDocumentViewSet):
+    queryset = Sale.objects.select_related("warehouse", "customer").prefetch_related("items__product")
     serializer_class = SaleSerializer
 
     def get_queryset(self):
-        queryset = Sale.objects.select_related("warehouse", "customer").prefetch_related("items__product").all()
+        queryset = super().get_queryset()
 
         external_id = self.request.query_params.get("external_id")
         if external_id:
@@ -110,14 +151,12 @@ class SaleViewSet(ModelViewSet):
 
         return queryset
 
-    serializer_class = SaleSerializer
-
-    @action(detail=True, methods=["post"], url_path="post")
+    @action(detail=True, methods=["post"], url_path="post", permission_classes=[DocumentPostingPermission])
     def post_sale(self, request, pk=None):
         sale = self.get_object()
 
         try:
-            process_sale_post(sale)
+            sale = process_sale_post(sale)
 
         except InventoryError as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
@@ -131,6 +170,7 @@ class SaleViewSet(ModelViewSet):
 class CustomerViewSet(ModelViewSet):
     queryset = Customer.objects.all()
     serializer_class = CustomerSerializer
+    permission_classes = [permissions.DjangoModelPermissions]
 
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -143,20 +183,3 @@ class CustomerViewSet(ModelViewSet):
                 phone = f"+{phone}"
             queryset = queryset.filter(phone=phone)
         return queryset
-
-    def create(self, request, *args, **kwargs):
-        print("REQUEST DATA:", request.data)
-
-        serializer = self.get_serializer(data=request.data)
-
-        if not serializer.is_valid():
-            print("VALIDATION ERRORS:", serializer.errors)
-            return Response(serializer.errors, status=400)
-
-        try:
-            self.perform_create(serializer)
-        except Exception as e:
-            print("SAVE ERROR:", repr(e))
-            raise
-
-        return Response(serializer.data, status=201)

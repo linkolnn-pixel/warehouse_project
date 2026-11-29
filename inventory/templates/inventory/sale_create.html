@@ -47,7 +47,9 @@
                 <label class="form-label">Клиент</label>
                 <div class="input-group">
                     {{ form.customer }}
-                    <button type="button" class="btn btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#addCustomerModal">+</button>
+                    {% if perms.inventory.add_customer %}
+                        <button type="button" class="btn btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#addCustomerModal">+</button>
+                    {% endif %}
                 </div>
                 {% for error in form.customer.errors %}
                     <div class="text-danger small">
@@ -119,6 +121,9 @@
 
                             {% if f.instance.product %}
                                 {{ f.instance.product.name }}
+                                {{ f.product.as_hidden }}
+                            {% elif f.cleaned_data.product %}
+                                {{ f.cleaned_data.product.name }}
                                 {{ f.product.as_hidden }}
                             {% elif f.initial.product %}
                                 {{ f.initial.product.name }}
@@ -216,6 +221,8 @@
     </form>
 </div>
 
+{{ warehouse_balances|json_script:"sale-warehouse-balances" }}
+
 <!-- Модальное окно Клиента -->
 <div class="modal fade" id="addCustomerModal" tabindex="-1">
   <div class="modal-dialog">
@@ -272,6 +279,8 @@ document.addEventListener("DOMContentLoaded", function () {
     const urlParams = new URLSearchParams(window.location.search);
 
     const customerField = document.getElementById("id_customer") || document.querySelector('select[name="customer"]');
+    const warehouseField = document.getElementById("id_warehouse");
+    const warehouseBalances = JSON.parse(document.getElementById("sale-warehouse-balances").textContent);
     const addProductsLink = document.getElementById("add-products-link");
 
     let storedQuantities = {};
@@ -289,6 +298,9 @@ document.addEventListener("DOMContentLoaded", function () {
 
         const params = new URLSearchParams();
         params.append("target", "sale");
+        if (warehouseField.value) {
+            params.set("warehouse", warehouseField.value);
+        }
 
         if (customerField && customerField.value) {
             params.append("customer", customerField.value);
@@ -350,6 +362,19 @@ document.addEventListener("DOMContentLoaded", function () {
             }
         }
     }
+
+    warehouseField.addEventListener("change", () => {
+        const balances = warehouseBalances[warehouseField.value] || {};
+        document.querySelectorAll(".sale-item-row").forEach(row => {
+            const product = row.querySelector('input[name$="-product"]');
+            const balance = row.querySelector('input[name$="-balance"]');
+            if (!product || !balance) return;
+            balance.value = Number(balances[product.value] || 0);
+            row.querySelector(".balance-field").textContent = balance.value;
+            validateRowStock(row);
+        });
+        updateAddProductsLink();
+    });
 
     /* ==========================================
        ПОДСТАНОВКА КОЛИЧЕСТВА ПРИ ЗАГРУЗКЕ

@@ -36,6 +36,16 @@ else:
     SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "django-insecure-local-dev-key")
     DEBUG = os.getenv("DJANGO_DEBUG", "True") == "True"
 
+if AMVERA:
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = 31536000
+    trust_proxy_https = os.getenv("DJANGO_TRUST_PROXY_HTTPS", "False") == "True"
+    if trust_proxy_https:
+        SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    # Without a verified scheme header the edge proxy must enforce HTTPS.
+    SECURE_SSL_REDIRECT = os.getenv("DJANGO_SECURE_SSL_REDIRECT", str(trust_proxy_https)) == "True"
+
 # ============================================================
 # HOSTS / CSRF
 # ============================================================
@@ -119,6 +129,7 @@ if AMVERA:
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": "/data/db.sqlite3",
+            "OPTIONS": {"transaction_mode": "IMMEDIATE", "timeout": 20},
         }
     }
 
@@ -127,6 +138,7 @@ else:
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": str(BASE_DIR / "db.sqlite3"),
+            "OPTIONS": {"transaction_mode": "IMMEDIATE", "timeout": 20},
         }
     }
 

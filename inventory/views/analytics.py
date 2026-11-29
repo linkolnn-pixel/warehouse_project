@@ -44,7 +44,7 @@ def _sales_periods(now):
             line_revenue, line_profit = daily_items.get(day, (0, 0))
             delivery = daily_delivery.get(day, 0)
             bucket["end"] = day
-            bucket["revenue"] += line_revenue - delivery
+            bucket["revenue"] += line_revenue
             bucket["profit"] += line_profit - delivery
             bucket["has_sales"] |= day in daily_items or day in daily_delivery
 

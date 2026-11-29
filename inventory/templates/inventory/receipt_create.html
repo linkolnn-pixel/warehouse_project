@@ -48,7 +48,9 @@
                 <label class="form-label">Поставщик</label>
                 <div class="input-group">
                     {{ form.supplier }}
-                    <button type="button" class="btn btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#addSupplierModal">+</button>
+                    {% if perms.inventory.add_supplier %}
+                        <button type="button" class="btn btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#addSupplierModal">+</button>
+                    {% endif %}
                 </div>
                 {% for error in form.supplier.errors %}
                     <div class="text-danger small">
@@ -75,6 +77,9 @@
                 </a>
             </div>
             {{ formset.management_form }}
+            {% if formset.non_form_errors %}
+                <div class="alert alert-danger">{{ formset.non_form_errors }}</div>
+            {% endif %}
             <div class="table-scroll" tabindex="0" aria-label="Таблица">
             <table class="table table-bordered align-middle">
                 <thead class="table-light">
@@ -94,13 +99,13 @@
                             <td>
                             {% if f.instance.pk %}
                                 {{ f.instance.product.name }}
-                                {{ f.product.as_hidden }}
+                            {% elif f.cleaned_data.product %}
+                                {{ f.cleaned_data.product.name }}
                             {% elif f.initial.product %}
                                 {{ f.initial.product.name }}
-                                {{ f.product.as_hidden }}
-                            {% else %}
-                                {{ f.product.as_hidden }}
                             {% endif %}
+                                {{ f.product.as_hidden }}
+                                <div class="text-danger small">{{ f.product.errors }}</div>
                             </td>
                             <td>
                                 <div class="quantity-field">
@@ -113,8 +118,8 @@
                                 {% endfor %}
                                 <div class="stock-error text-danger small"></div>
                             </td>
-                            <td>{{ f.cost_price }}</td>
-                            <td>{{ f.sale_price }}</td>
+                            <td>{{ f.cost_price }}<div class="text-danger small">{{ f.cost_price.errors }}</div></td>
+                            <td>{{ f.sale_price }}<div class="text-danger small">{{ f.sale_price.errors }}</div></td>
                             <td class="text-center">
                                 {% if f.DELETE %}
                                     {{ f.DELETE.as_hidden }}
@@ -136,6 +141,7 @@
                 <div class="document-delivery">
                     <label class="form-label" for="{{ form.delivery_cost.id_for_label }}">Расходы на доставку</label>
                     {{ form.delivery_cost }}
+                    <div class="text-danger small">{{ form.delivery_cost.errors }}</div>
                 </div>
                 <p class="mb-0">
                     Итого по накладной
@@ -188,6 +194,7 @@ document.addEventListener("DOMContentLoaded", function () {
     const urlParams = new URLSearchParams(window.location.search);
 
     const supplierField = document.getElementById("id_supplier") || document.querySelector('select[name="supplier"]');
+    const warehouseField = document.getElementById("id_warehouse");
     const addProductsLink = document.getElementById("add-products-link");
     const receiptForm = document.getElementById("receipt-form") || document.querySelector("form[method='post']");
 
@@ -281,6 +288,9 @@ document.addEventListener("DOMContentLoaded", function () {
         if (!addProductsLink) return;
 
         const params = new URLSearchParams();
+        if (warehouseField.value) {
+            params.set("warehouse", warehouseField.value);
+        }
         params.append("target", "receipt");
 
         if (supplierField && supplierField.value) {
@@ -409,6 +419,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (supplierField) {
         supplierField.addEventListener("change", updateAddProductsLink);
     }
+    warehouseField.addEventListener("change", updateAddProductsLink);
 
     /* Инициализация ссылок и итогов при загрузке */
     updateAddProductsLink();

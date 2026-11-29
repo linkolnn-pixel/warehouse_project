@@ -12,7 +12,7 @@ class InsufficientStockError(InventoryError):
         self.product_name = product_name
         self.balance = balance
         self.requested = requested
-        self.message = f"Недостаточно товара: {product_name}. " f"Доступно: {balance} шт., запрошено: {requested} шт."
+        self.message = f"Недостаточно товара: {product_name}. Доступно: {balance} шт., запрошено: {requested} шт."
         super().__init__(self.message)
 
 
@@ -28,6 +28,11 @@ class ExcelImportError(InventoryError):
     """Ошибка при парсинге Excel-файла."""
 
     pass
+
+
+class EmptyDocumentError(InventoryError):
+    def __init__(self):
+        super().__init__("Добавьте хотя бы один товар в документ.")
 
 
 class InvalidQuantityError(InventoryError):

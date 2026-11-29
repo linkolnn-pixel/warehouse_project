@@ -140,18 +140,24 @@
 
                                 <!-- Показываем кнопку удаления только если это черновики -->
                                 {% if request.GET.status == 'draft' %}
-                                    {% if doc.type == 'IN' %}
-                                        <a href="{% url 'receipt_delete' doc.document.id %}"
-                                           class="btn btn-sm btn-outline-danger flex-shrink-0"
-                                           onclick="event.stopPropagation(); return confirm('Удалить черновик прихода?');">
-                                            <i class="fa-solid fa-trash"></i>
-                                        </a>
-                                    {% elif doc.type == 'OUT' %}
-                                        <a href="{% url 'sale_delete' doc.document.id %}"
-                                           class="btn btn-sm btn-outline-danger flex-shrink-0"
-                                           onclick="event.stopPropagation(); return confirm('Удалить черновик продажи?');">
-                                            <i class="fa-solid fa-trash"></i>
-                                        </a>
+                                    {% if doc.type == 'IN' and perms.inventory.delete_receipt %}
+                                        <form method="post" class="flex-shrink-0"
+                                              action="{% url 'receipt_delete' doc.document.id %}?return_to={{ request.get_full_path|urlencode:"" }}"
+                                              onclick="event.stopPropagation();" onsubmit="return confirm('Удалить черновик прихода?');">
+                                            {% csrf_token %}
+                                            <button type="submit" class="btn btn-sm btn-outline-danger" aria-label="Удалить черновик прихода">
+                                                <i class="fa-solid fa-trash" aria-hidden="true"></i>
+                                            </button>
+                                        </form>
+                                    {% elif doc.type == 'OUT' and perms.inventory.delete_sale %}
+                                        <form method="post" class="flex-shrink-0"
+                                              action="{% url 'sale_delete' doc.document.id %}?return_to={{ request.get_full_path|urlencode:"" }}"
+                                              onclick="event.stopPropagation();" onsubmit="return confirm('Удалить черновик продажи?');">
+                                            {% csrf_token %}
+                                            <button type="submit" class="btn btn-sm btn-outline-danger" aria-label="Удалить черновик продажи">
+                                                <i class="fa-solid fa-trash" aria-hidden="true"></i>
+                                            </button>
+                                        </form>
                                     {% endif %}
                                 {% endif %}
                             </div>

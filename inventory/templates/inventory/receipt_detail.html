@@ -38,28 +38,32 @@
                     <div class="alert alert-success d-inline-block py-2 mb-2 px-3">
                         Приход проведен
                     </div>
-                    <br>
-                    <form action="{% url 'receipt_unpost' receipt.pk %}?return_to={{ back_url|urlencode:"" }}" method="post" class="d-inline">
-                        {% csrf_token %}
-                        <button type="submit" class="btn btn-warning">
-                            Отменить проведение
-                        </button>
-                    </form>
+                    {% if perms.inventory.change_receipt %}
+                        <br>
+                        <form action="{% url 'receipt_unpost' receipt.pk %}?return_to={{ back_url|urlencode:"" }}" method="post" class="d-inline">
+                            {% csrf_token %}
+                            <button type="submit" class="btn btn-warning">
+                                Отменить проведение
+                            </button>
+                        </form>
+                    {% endif %}
                 {% else %}
                     <div class="mb-3">
                         <span class="badge bg-secondary fs-6">Черновик (не проведено)</span>
                     </div>
 
-                    <a href="{% url 'receipt_edit' receipt.pk %}?return_to={{ back_url|urlencode:"" }}" class="btn btn-primary me-2">
-                        Редактировать
-                    </a>
+                    {% if perms.inventory.change_receipt %}
+                        <a href="{% url 'receipt_edit' receipt.pk %}?return_to={{ back_url|urlencode:"" }}" class="btn btn-primary me-2">
+                            Редактировать
+                        </a>
 
-                    <form method="post" action="{% url 'receipt_post' receipt.pk %}?return_to={{ back_url|urlencode:"" }}" class="d-inline">
-                        {% csrf_token %}
-                        <button type="submit" class="btn btn-success">
-                            Провести приход
-                        </button>
-                    </form>
+                        <form method="post" action="{% url 'receipt_post' receipt.pk %}?return_to={{ back_url|urlencode:"" }}" class="d-inline">
+                            {% csrf_token %}
+                            <button type="submit" class="btn btn-success">
+                                Провести приход
+                            </button>
+                        </form>
+                    {% endif %}
                 {% endif %}
             </div>
         </div>
