@@ -1,21 +1,37 @@
+from functools import wraps
+
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required
+from django.contrib.auth.decorators import login_required, permission_required
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.forms import inlineformset_factory
 from django.shortcuts import redirect, render
 from django.urls import reverse
+from django.views.decorators.http import require_POST
 from rest_framework.generics import get_object_or_404
 
+from inventory.exceptions import InventoryError
 from inventory.forms import ReceiptForm, ReceiptItemForm, SaleForm, SaleItemForm
-from inventory.models import Product, Receipt, ReceiptItem, Sale, SaleItem, Warehouse
+from inventory.models import Product, Receipt, ReceiptItem, Sale, SaleItem, StockBalance
 from inventory.navigation import return_destination, url_with_return
 from inventory.services import (
     process_receipt_post,
     process_receipt_unpost,
     process_sale_post,
     process_sale_unpost,
+    select_warehouse,
 )
+
+
+def _atomic_post(view):
+    @wraps(view)
+    def wrapped(request, *args, **kwargs):
+        if request.method == "POST":
+            with transaction.atomic():
+                return view(request, *args, **kwargs)
+        return view(request, *args, **kwargs)
+
+    return wrapped
 
 
 def _document_return_url(request):
@@ -28,10 +44,30 @@ def _document_detail_url(request, route, pk):
     return url_with_return(reverse(route, kwargs={"pk": pk}), _document_return_url(request))
 
 
+def _sale_form_balances(formset, warehouse):
+    products = {}
+    for form in formset:
+        product = getattr(form, "cleaned_data", {}).get("product") or form.initial.get("product")
+        product_id = getattr(product, "pk", product) or form.instance.product_id
+        if product_id:
+            products[form.prefix] = product_id
+
+    balances: dict[int, dict] = {}
+    rows = StockBalance.objects.filter(product_id__in=products.values())
+    for warehouse_id, product_id, quantity in rows.values_list("warehouse_id", "product_id", "quantity"):
+        balances.setdefault(warehouse_id, {})[product_id] = quantity
+
+    selected_balances = balances.get(warehouse.pk, {})
+    for form in formset:
+        form.initial["balance"] = selected_balances.get(products.get(form.prefix), 0)
+    return balances
+
+
 @login_required
-@transaction.atomic
+@permission_required("inventory.add_receipt", raise_exception=True)
+@_atomic_post
 def receipt_create(request):
-    warehouse = Warehouse.objects.first()
+    warehouse = select_warehouse(request.GET.get("warehouse", ""))
     if not warehouse:
         messages.error(request, "Нет склада. Создайте склад.")
         return redirect("stock_management")
@@ -46,7 +82,9 @@ def receipt_create(request):
         Receipt,
         ReceiptItem,
         form=ReceiptItemForm,
-        extra=len(products) if products else 1,
+        extra=max(len(products) - 1, 0),
+        min_num=1,
+        validate_min=True,
         can_delete=True,
     )
 
@@ -55,28 +93,25 @@ def receipt_create(request):
         if not post_data.get("supplier") and supplier_id:
             post_data["supplier"] = supplier_id
 
-        form = ReceiptForm(post_data)
-        if form.is_valid():
-            receipt = form.save(commit=False)
-            receipt.warehouse = form.cleaned_data["warehouse"]
-            receipt.save()
+        receipt = Receipt()
+        form = ReceiptForm(post_data, instance=receipt)
+        formset = ReceiptItemFormSetDynamic(post_data, instance=receipt)
+        valid_header = form.is_valid()
+        valid_items = formset.is_valid()
+        if valid_header and valid_items:
+            receipt = form.save()
+            formset.save()
 
-            formset = ReceiptItemFormSetDynamic(request.POST, instance=receipt)
-            if formset.is_valid():
-                items = formset.save(commit=False)
-                for item in items:
-                    item.receipt = receipt
-                    item.save()
-                for obj in formset.deleted_objects:
-                    obj.delete()
-
+            if request.user.has_perm("inventory.change_receipt"):
                 try:
                     process_receipt_post(receipt)
                     messages.success(request, f"Приход №{receipt.number} успешно создан и проведен!")
-                except Exception as e:
+                except InventoryError as e:
                     messages.warning(request, f"Приход сохранен как черновик, но провести не удалось: {e}")
+            else:
+                messages.success(request, f"Приход №{receipt.number} сохранён как черновик.")
 
-                return redirect("receipt_detail", pk=receipt.pk)
+            return redirect("receipt_detail", pk=receipt.pk)
     else:
         initial_data = {"warehouse": warehouse}
         if supplier_id:
@@ -95,9 +130,10 @@ def receipt_create(request):
 
 
 @login_required
-@transaction.atomic
+@permission_required("inventory.add_sale", raise_exception=True)
+@_atomic_post
 def sale_create(request):
-    warehouse = Warehouse.objects.first()
+    warehouse = select_warehouse(request.GET.get("warehouse", ""))
     if not warehouse:
         messages.error(request, "Нет склада.")
         return redirect("stock_management")
@@ -112,7 +148,9 @@ def sale_create(request):
         Sale,
         SaleItem,
         form=SaleItemForm,
-        extra=len(products) if products else 1,
+        extra=max(len(products) - 1, 0),
+        min_num=1,
+        validate_min=True,
         can_delete=True,
     )
 
@@ -125,7 +163,10 @@ def sale_create(request):
         sale = Sale()
         formset = SaleItemFormSetDynamic(request.POST, instance=sale)
 
-        if form.is_valid() and formset.is_valid():
+        valid_header = form.is_valid()
+        valid_items = formset.is_valid()
+        warehouse = form.cleaned_data.get("warehouse") or warehouse
+        if valid_header and valid_items:
             submitted_product_ids = []
             for item_form in formset:
                 if item_form.cleaned_data and not item_form.cleaned_data.get("DELETE"):
@@ -166,13 +207,14 @@ def sale_create(request):
                 for obj in formset.deleted_objects:
                     obj.delete()
 
-                try:
-                    process_sale_post(sale)
-                    messages.success(request, f"Продажа №{sale.number} успешно создана и проведена!")
-                except (ValidationError, ValueError) as e:
-                    messages.warning(request, f"Продажа создана, но не проведена: {e}")
-                except Exception as e:
-                    messages.warning(request, f"Продажа создана, но произошла ошибка при проведении: {e}")
+                if request.user.has_perm("inventory.change_sale"):
+                    try:
+                        process_sale_post(sale)
+                        messages.success(request, f"Продажа №{sale.number} успешно создана и проведена!")
+                    except InventoryError as e:
+                        messages.warning(request, f"Продажа создана, но не проведена: {e}")
+                else:
+                    messages.success(request, f"Продажа №{sale.number} сохранена как черновик.")
 
                 return redirect("sale_detail", pk=sale.pk)
     else:
@@ -185,30 +227,21 @@ def sale_create(request):
         sale = Sale()
         formset = SaleItemFormSetDynamic(instance=sale, initial=initial)
 
-    for form_item in formset:
-        prod = None
-        if hasattr(form_item, "cleaned_data") and form_item.cleaned_data and form_item.cleaned_data.get("product"):
-            prod = form_item.cleaned_data.get("product")
-        elif form_item.instance and form_item.instance.pk and form_item.instance.product:
-            prod = form_item.instance.product
-        elif form_item.initial and form_item.initial.get("product"):
-            prod = form_item.initial.get("product")
-            if isinstance(prod, int) or (isinstance(prod, str) and prod.isdigit()):
-                prod = Product.objects.filter(id=int(prod)).first()
-
-        if form_item.initial is None:
-            form_item.initial = {}
-
-        if prod:
-            form_item.initial["balance"] = prod.get_balance(warehouse)
-        else:
-            form_item.initial["balance"] = 0
-
-    return render(request, "inventory/sale_create.html", {"form": form, "formset": formset, "customer_id": customer_id})
+    return render(
+        request,
+        "inventory/sale_create.html",
+        {
+            "form": form,
+            "formset": formset,
+            "customer_id": customer_id,
+            "warehouse_balances": _sale_form_balances(formset, warehouse),
+        },
+    )
 
 
 @login_required
-@transaction.atomic
+@permission_required("inventory.change_sale", raise_exception=True)
+@_atomic_post
 def sale_edit(request, pk):
     sales = Sale.objects.select_for_update() if request.method == "POST" else Sale.objects.all()
     sale = get_object_or_404(sales, pk=pk)
@@ -218,7 +251,9 @@ def sale_edit(request, pk):
         return redirect(_document_detail_url(request, "sale_detail", pk))
 
     warehouse = sale.warehouse
-    SaleItemFormSetDynamic = inlineformset_factory(Sale, SaleItem, form=SaleItemForm, extra=0, can_delete=True)
+    SaleItemFormSetDynamic = inlineformset_factory(
+        Sale, SaleItem, form=SaleItemForm, extra=0, can_delete=True, min_num=1, validate_min=True
+    )
 
     if request.method == "POST":
         form = SaleForm(request.POST, instance=sale)
@@ -241,25 +276,6 @@ def sale_edit(request, pk):
         form = SaleForm(instance=sale)
         formset = SaleItemFormSetDynamic(instance=sale)
 
-    for form_item in formset:
-        prod = None
-        if hasattr(form_item, "cleaned_data") and form_item.cleaned_data and form_item.cleaned_data.get("product"):
-            prod = form_item.cleaned_data.get("product")
-        elif form_item.instance and form_item.instance.pk and form_item.instance.product:
-            prod = form_item.instance.product
-        elif form_item.initial and form_item.initial.get("product"):
-            prod = form_item.initial.get("product")
-            if isinstance(prod, int) or (isinstance(prod, str) and prod.isdigit()):
-                prod = Product.objects.filter(id=int(prod)).first()
-
-        if form_item.initial is None:
-            form_item.initial = {}
-
-        if prod:
-            form_item.initial["balance"] = prod.get_balance(warehouse)
-        else:
-            form_item.initial["balance"] = 0
-
     return render(
         request,
         "inventory/sale_create.html",
@@ -268,13 +284,17 @@ def sale_edit(request, pk):
             "formset": formset,
             "is_edit": True,
             "sale": sale,
+            "warehouse_balances": _sale_form_balances(
+                formset, getattr(form, "cleaned_data", {}).get("warehouse") or warehouse
+            ),
             "detail_url": _document_detail_url(request, "sale_detail", pk),
         },
     )
 
 
 @login_required
-@transaction.atomic
+@permission_required("inventory.change_receipt", raise_exception=True)
+@_atomic_post
 def receipt_edit(request, pk):
     receipts = Receipt.objects.select_for_update() if request.method == "POST" else Receipt.objects.all()
     receipt = get_object_or_404(receipts, pk=pk)
@@ -284,7 +304,7 @@ def receipt_edit(request, pk):
         return redirect(_document_detail_url(request, "receipt_detail", pk))
 
     ReceiptItemFormSetDynamic = inlineformset_factory(
-        Receipt, ReceiptItem, form=ReceiptItemForm, extra=0, can_delete=True
+        Receipt, ReceiptItem, form=ReceiptItemForm, extra=0, can_delete=True, min_num=1, validate_min=True
     )
 
     if request.method == "POST":
@@ -316,6 +336,8 @@ def receipt_edit(request, pk):
 
 
 @login_required
+@require_POST
+@permission_required("inventory.change_sale", raise_exception=True)
 def sale_post(request, pk):
     sale = get_object_or_404(Sale, pk=pk)
     try:
@@ -336,6 +358,8 @@ def sale_detail(request, pk):
 
 
 @login_required
+@require_POST
+@permission_required("inventory.change_sale", raise_exception=True)
 def sale_unpost(request, pk):
     sale = get_object_or_404(Sale, pk=pk)
     try:
@@ -346,6 +370,8 @@ def sale_unpost(request, pk):
 
 
 @login_required
+@require_POST
+@permission_required("inventory.change_receipt", raise_exception=True)
 def receipt_post(request, pk):
     receipt = get_object_or_404(Receipt, pk=pk)
     try:
@@ -365,6 +391,8 @@ def receipt_detail(request, pk):
 
 
 @login_required
+@require_POST
+@permission_required("inventory.change_receipt", raise_exception=True)
 def receipt_unpost(request, pk):
     receipt = get_object_or_404(Receipt, pk=pk)
     try:

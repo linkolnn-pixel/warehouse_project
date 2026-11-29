@@ -6,13 +6,16 @@ from django.db.models import Case, Value, When
 
 from .exceptions import (
     DocumentAlreadyPostedError,
+    EmptyDocumentError,
     ExcelImportError,
     InsufficientStockError,
     InvalidQuantityError,
+    InventoryError,
 )
 from .models import (
     Category,
     Product,
+    ProductCodeSequence,
     Receipt,
     Sale,
     SaleItem,
@@ -21,7 +24,16 @@ from .models import (
     StockLot,
     Supplier,
     Transaction,
+    Warehouse,
 )
+
+
+def select_warehouse(warehouse_id=""):
+    if warehouse_id.isascii() and warehouse_id.isdecimal() and len(warehouse_id) <= 19:
+        warehouse = Warehouse.objects.filter(pk=warehouse_id).first()
+        if warehouse:
+            return warehouse
+    return Warehouse.objects.first()
 
 
 @transaction.atomic
@@ -221,6 +233,9 @@ def import_products_from_excel(file_obj) -> tuple[int, int]:
 
     # 10. Массовое создание
     if products_to_create:
+        codes = ProductCodeSequence.reserve_codes(len(products_to_create))
+        for product, code in zip(products_to_create, codes, strict=True):
+            product.internal_code = f"{code:04d}"
         Product.objects.bulk_create(products_to_create)
 
     return len(products_to_create), skip_count
@@ -244,12 +259,14 @@ def _get_balance(product_id, warehouse_id):
 
 
 @transaction.atomic
-def process_receipt_post(receipt: Receipt):
+def process_receipt_post(receipt: Receipt) -> Receipt:
     receipt = Receipt.objects.select_for_update().get(pk=receipt.pk)
     if receipt.posted:
         raise DocumentAlreadyPostedError("Приход", receipt.number)
 
     items = list(receipt.items.select_related("product").order_by("pk"))
+    if not items:
+        raise EmptyDocumentError()
     for item in items:
         if item.quantity <= 0:
             raise InvalidQuantityError(item.product.name)
@@ -306,6 +323,7 @@ def process_receipt_post(receipt: Receipt):
     Product.all_objects.bulk_update(products.values(), ["cost_price", "sale_price"])
     receipt.posted = True
     receipt.save(update_fields=["posted"])
+    return receipt
 
 
 @transaction.atomic
@@ -351,16 +369,18 @@ def _allocate_fifo(item, lots):
         needed -= quantity
         if not needed:
             return allocations
-    raise ValueError(f"Остаток товара «{item.product.name}» не совпадает с остатком партий FIFO.")
+    raise InventoryError(f"Остаток товара «{item.product.name}» не совпадает с остатком партий FIFO.")
 
 
 @transaction.atomic
-def process_sale_post(sale: Sale):
+def process_sale_post(sale: Sale) -> Sale:
     sale = Sale.objects.select_for_update().get(pk=sale.pk)
     if sale.posted:
         raise DocumentAlreadyPostedError("Продажа", sale.number)
 
     items = list(sale.items.select_related("product").order_by("pk"))
+    if not items:
+        raise EmptyDocumentError()
     quantities: dict[int, int] = {}
     for item in items:
         if item.quantity <= 0:
@@ -411,6 +431,7 @@ def process_sale_post(sale: Sale):
     Transaction.objects.bulk_create(movements)
     sale.posted = True
     sale.save(update_fields=["posted"])
+    return sale
 
 
 @transaction.atomic

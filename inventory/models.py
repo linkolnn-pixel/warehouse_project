@@ -151,13 +151,17 @@ class ProductCodeSequence(models.Model):
 
     @classmethod
     @transaction.atomic
-    def get_next_code(cls):
+    def reserve_codes(cls, count):
         # Блокируем строку, чтобы никто другой не мог её читать/писать пока мы работаем
-        sequence, created = cls.objects.select_for_update().get_or_create(pk=1)
+        sequence, _ = cls.objects.select_for_update().get_or_create(pk=1)
         current_code = sequence.next_code
-        sequence.next_code += 1
+        sequence.next_code += count
         sequence.save(update_fields=["next_code"])
-        return current_code
+        return range(current_code, sequence.next_code)
+
+    @classmethod
+    def get_next_code(cls):
+        return cls.reserve_codes(1).start
 
 
 class DocumentSequence(models.Model):

@@ -32,7 +32,7 @@ class CustomerAdmin(admin.ModelAdmin):
         )
 
 
-@admin.action(description="Пересчитать остатки")
+@admin.action(permissions=["change"], description="Пересчитать остатки")
 @transaction.atomic
 def recalculate_stock(modeladmin, request, queryset):
     mismatches = 0
@@ -116,7 +116,15 @@ class TransactionAdmin(admin.ModelAdmin):
         "sale__customer__last_name",
     )
     date_hierarchy = "date"
-    readonly_fields = ("date",)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
     @admin.display(description="Контрагент")
     def get_counterparty(self, obj):
@@ -133,7 +141,7 @@ class SaleItemInline(admin.TabularInline):
     autocomplete_fields = ["product"]
 
 
-@admin.action(description="Провести выбранные заказы (списать товар)")
+@admin.action(permissions=["change"], description="Провести выбранные заказы (списать товар)")
 def admin_post_sales(modeladmin, request, queryset):
     success_count = 0
     error_count = 0
@@ -153,7 +161,7 @@ def admin_post_sales(modeladmin, request, queryset):
         modeladmin.message_user(request, f"Успешно проведено заказов: {success_count}", level=messages.SUCCESS)
 
 
-@admin.action(description="Отменить проведение (вернуть товары)")
+@admin.action(permissions=["change"], description="Отменить проведение (вернуть товары)")
 def admin_unpost_sales(modeladmin, request, queryset):
     success_count = 0
     for sale in queryset:

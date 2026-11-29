@@ -88,6 +88,7 @@ class WarehouseStockSerializer(serializers.ModelSerializer):
 
 
 class ReceiptItemSerializer(serializers.ModelSerializer):
+    quantity = serializers.IntegerField(min_value=1, max_value=2147483647)
     product_name = serializers.CharField(source="product.name", read_only=True)
     total_cost = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     total_sale = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
@@ -107,7 +108,7 @@ class ReceiptItemSerializer(serializers.ModelSerializer):
 
 
 class ReceiptSerializer(serializers.ModelSerializer):
-    items = ReceiptItemSerializer(many=True)
+    items = ReceiptItemSerializer(many=True, allow_empty=False)
     supplier_name = serializers.CharField(source="supplier.company_name", read_only=True, allow_null=True)
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
 
@@ -135,15 +136,27 @@ class ReceiptSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def create(self, validated_data):
-        items_data = validated_data.pop("items", [])
+        items_data = validated_data.pop("items")
         receipt = Receipt.objects.create(**validated_data)
+        ReceiptItem.objects.bulk_create([ReceiptItem(receipt=receipt, **item_data) for item_data in items_data])
+        return receipt
 
-        if items_data:
-            ReceiptItem.objects.bulk_create([ReceiptItem(receipt=receipt, **item_data) for item_data in items_data])
+    def validate_items(self, rows):
+        if any(not {"product", "quantity", "cost_price"} <= row.keys() for row in rows):
+            raise serializers.ValidationError("Для каждой позиции укажите товар, количество и себестоимость.")
+        return rows
+
+    def update(self, instance, validated_data):
+        rows = validated_data.pop("items", None)
+        receipt = super().update(instance, validated_data)
+        if rows is not None:
+            receipt.items.all().delete()
+            ReceiptItem.objects.bulk_create([ReceiptItem(receipt=receipt, **row) for row in rows])
         return receipt
 
 
 class SaleItemSerializer(serializers.ModelSerializer):
+    quantity = serializers.IntegerField(min_value=1, max_value=2147483647)
     product_name = serializers.CharField(source="product.name", read_only=True)
     total = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
 
@@ -160,7 +173,7 @@ class SaleItemSerializer(serializers.ModelSerializer):
 
 
 class SaleSerializer(serializers.ModelSerializer):
-    items = SaleItemSerializer(many=True)
+    items = SaleItemSerializer(many=True, allow_empty=False)
     customer_name = serializers.SerializerMethodField()
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
 
@@ -199,6 +212,19 @@ class SaleSerializer(serializers.ModelSerializer):
         sale = Sale.objects.create(**validated_data)
 
         SaleItem.objects.bulk_create([SaleItem(sale=sale, **item_data) for item_data in items_data])
+        return sale
+
+    def validate_items(self, rows):
+        if any(not {"product", "quantity", "sale_price"} <= row.keys() for row in rows):
+            raise serializers.ValidationError("Для каждой позиции укажите товар, количество и цену продажи.")
+        return rows
+
+    def update(self, instance, validated_data):
+        rows = validated_data.pop("items", None)
+        sale = super().update(instance, validated_data)
+        if rows is not None:
+            sale.items.all().delete()
+            SaleItem.objects.bulk_create([SaleItem(sale=sale, **row) for row in rows])
         return sale
 
 

@@ -1,4 +1,5 @@
 import json
+from urllib.parse import urlencode
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -14,7 +15,7 @@ from ..exceptions import ExcelImportError
 from ..forms import CategoryForm, ProductEditForm, ProductForm
 from ..models import Category, Product, Supplier, Transaction, Warehouse
 from ..navigation import return_destination, url_with_return, with_query_parameter
-from ..services import import_products_from_excel
+from ..services import import_products_from_excel, select_warehouse
 
 
 @login_required
@@ -226,10 +227,11 @@ def product_picker(request):
     category_id = request.GET.get("category")
     customer_id = request.POST.get("customer") or request.GET.get("customer")
     supplier_id = request.POST.get("supplier") or request.GET.get("supplier")
+    warehouse_id = request.POST.get("warehouse") or request.GET.get("warehouse", "")
     selected_existing = request.GET.getlist("selected")
     selected_from_products = request.GET.getlist("products")
     selected_ids = {int(x) for x in (selected_existing + selected_from_products) if x.isdigit()}
-    warehouse = Warehouse.objects.first()
+    warehouse = select_warehouse(warehouse_id)
     warehouse_id = warehouse.id if warehouse else None
 
     products = Product.objects.with_balances(warehouse_id).select_related("category", "supplier")
@@ -248,25 +250,25 @@ def product_picker(request):
         all_products = [x for x in all_products if x.isdigit()]
         # Убираем дубли
         all_products = list(dict.fromkeys(all_products))
-        params = []
-        for product_id in all_products:
-            params.append(f"products={product_id}")
+        params = [("products", product_id) for product_id in all_products]
         if target:
-            params.append(f"target={target}")
+            params.append(("target", target))
+        if warehouse_id:
+            params.append(("warehouse", str(warehouse_id)))
         supplier_id = request.POST.get("supplier")
         if supplier_id:
-            params.append(f"supplier={supplier_id}")
+            params.append(("supplier", supplier_id))
         customer_id = request.POST.get("customer")
 
         if customer_id:
-            params.append(f"customer={customer_id}")
+            params.append(("customer", customer_id))
         if target == "sale":
             url = reverse("sale_create")
         else:
             url = reverse("receipt_create")
 
         if params:
-            url += "?" + "&".join(params)
+            url += "?" + urlencode(params)
         return redirect(url)
 
     categories = Category.objects.all()
@@ -291,6 +293,7 @@ def product_picker(request):
             "target": target,
             "customer_id": customer_id,
             "supplier_id": supplier_id,
+            "warehouse_id": warehouse_id,
             "suppliers": suppliers,
             "brands": brands,
         },
