@@ -1,3 +1,5 @@
+from collections import Counter
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from rest_framework import serializers
@@ -144,6 +146,8 @@ class ReceiptSerializer(serializers.ModelSerializer):
     def validate_items(self, rows):
         if any(not {"product", "quantity", "cost_price"} <= row.keys() for row in rows):
             raise serializers.ValidationError("Для каждой позиции укажите товар, количество и себестоимость.")
+        for row in rows:
+            row.setdefault("sale_price", None)
         return rows
 
     def update(self, instance, validated_data):
@@ -223,8 +227,11 @@ class SaleSerializer(serializers.ModelSerializer):
         rows = validated_data.pop("items", None)
         sale = super().update(instance, validated_data)
         if rows is not None:
-            sale.items.all().delete()
-            SaleItem.objects.bulk_create([SaleItem(sale=sale, **row) for row in rows])
+            existing = Counter(sale.items.values_list("product_id", "quantity", "sale_price"))
+            incoming = Counter((row["product"].pk, row["quantity"], row["sale_price"]) for row in rows)
+            if existing != incoming:
+                sale.items.all().delete()
+                SaleItem.objects.bulk_create([SaleItem(sale=sale, **row) for row in rows])
         return sale
 
 

@@ -5,54 +5,10 @@
 {% endblock %}
 
 {% block extra_head %}
-<link rel="stylesheet" href="https://cdn.datatables.net/1.13.8/css/jquery.dataTables.min.css">
 <style>
     .page-content {
         padding-top: 18px !important;
         padding-bottom: 40px !important;
-    }
-
-    /* Компактная сводка метрик */
-    .metrics-row {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: baseline;
-        gap: 12px 44px;
-        border-top: 1px solid var(--border-light);
-        border-bottom: 1px solid var(--border-light);
-        padding: 12px 0;
-        margin-bottom: 14px;
-    }
-
-    .metric-block {
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-    }
-
-    .metric-label {
-        font-size: 12px;
-        color: var(--fg-secondary);
-    }
-
-    .metric-value {
-        font-size: 20px;
-        font-weight: 600;
-        letter-spacing: -0.02em;
-        font-variant-numeric: tabular-nums;
-        color: var(--fg-main);
-        line-height: 1.2;
-    }
-
-    .metric-value.is-profit {
-        color: var(--accent-profit);
-    }
-
-    .metric-unit {
-        font-size: 13px;
-        font-weight: 400;
-        color: var(--fg-muted);
-        margin-left: 3px;
     }
 
     /* Панель фильтров */
@@ -144,22 +100,14 @@
         color: var(--fg-main);
     }
 
+    .filter-toggle input[type="checkbox"] {
+        display: none;
+    }
+
     .filter-toggle.is-active {
         background: var(--fg-main);
         border-color: var(--fg-main);
         color: #ffffff;
-    }
-
-    .filter-toggle .toggle-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: var(--fg-muted);
-        transition: background 140ms ease;
-    }
-
-    .filter-toggle.is-active .toggle-dot {
-        background: #34d399;
     }
 
     /* Кнопка сброса */
@@ -177,9 +125,10 @@
         transition: background 140ms ease, color 140ms ease;
     }
 
-    .filter-reset.is-visible {
+    a.filter-reset {
         display: inline-flex;
         align-items: center;
+        text-decoration: none;
     }
 
     .filter-reset:hover {
@@ -192,12 +141,7 @@
         overflow-x: clip;
     }
 
-    .dataTables_wrapper {
-        font-size: 13.5px;
-        color: var(--fg-main);
-    }
-
-    table#stock-table.dataTable {
+    table#stock-table {
         width: 100% !important;
         border-collapse: separate;
         border-spacing: 0;
@@ -205,7 +149,7 @@
         margin: 0 !important;
     }
 
-    table#stock-table.dataTable thead th {
+    table#stock-table thead th {
         position: sticky;
         top: var(--nav-height, 56px);
         z-index: 20;
@@ -221,61 +165,33 @@
         user-select: none;
     }
 
-    table#stock-table.dataTable thead th.col-num {
+    table#stock-table thead th.col-num {
         text-align: right;
         padding-right: 26px;
     }
 
+    #stock-table th a {
+        color: inherit;
+    }
+
     /* Ровные стрелки сортировки */
-    table#stock-table.dataTable thead th.sorting::before,
-    table#stock-table.dataTable thead th.sorting::after,
-    table#stock-table.dataTable thead th.sorting_asc::before,
-    table#stock-table.dataTable thead th.sorting_asc::after,
-    table#stock-table.dataTable thead th.sorting_desc::before,
-    table#stock-table.dataTable thead th.sorting_desc::after {
-        right: 10px !important;
-        font-size: 8px !important;
-        line-height: 8px !important;
-        opacity: 0.22;
-        color: var(--fg-main);
-    }
-
-    table#stock-table.dataTable thead th.sorting::before,
-    table#stock-table.dataTable thead th.sorting_asc::before,
-    table#stock-table.dataTable thead th.sorting_desc::before {
-        bottom: 50% !important;
-        margin-bottom: 1px;
-    }
-
-    table#stock-table.dataTable thead th.sorting::after,
-    table#stock-table.dataTable thead th.sorting_asc::after,
-    table#stock-table.dataTable thead th.sorting_desc::after {
-        top: 50% !important;
-        margin-top: 1px;
-    }
-
-    table#stock-table.dataTable thead th.sorting_asc::before,
-    table#stock-table.dataTable thead th.sorting_desc::after {
-        opacity: 1 !important;
-    }
-
-    table#stock-table.dataTable tbody tr {
+    table#stock-table tbody tr {
         background: var(--bg-main) !important;
         transition: background 120ms ease;
     }
 
-    table#stock-table.dataTable tbody tr:hover {
+    table#stock-table tbody tr:hover {
         background: #f8f9fb !important;
     }
 
-    table#stock-table.dataTable tbody td {
+    table#stock-table tbody td {
         padding: 13px 12px;
         border-top: 1px solid var(--border-light);
         color: var(--fg-main);
         vertical-align: middle;
     }
 
-    table#stock-table.dataTable tbody tr:first-child td {
+    table#stock-table tbody tr:first-child td {
         border-top: none;
     }
 
@@ -327,7 +243,7 @@
     }
 
     /* Нижняя панель */
-    .dt-bottom {
+    .stock-pagination {
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -336,84 +252,16 @@
         padding-top: 16px;
     }
 
-    .dt-bottom-left {
-        display: flex;
-        align-items: center;
-        gap: 16px;
-        flex-wrap: wrap;
-    }
-
-    .dt-bottom .dataTables_length,
-    .dt-bottom .dataTables_info {
-        float: none !important;
-        padding: 0 !important;
-        margin: 0 !important;
-        font-size: 13px;
-        color: var(--fg-secondary);
-        font-variant-numeric: tabular-nums;
-    }
-
-    .dt-bottom .dataTables_length select {
-        height: 30px;
-        background: var(--bg-subtle);
-        border: 1px solid transparent;
-        border-radius: 6px;
-        padding: 0 8px;
-        font-size: 13px;
-        color: var(--fg-main);
-        margin: 0 4px;
-        outline: none;
-    }
-
-    .dt-bottom .dataTables_length select:focus {
-        background: var(--bg-main);
-        border-color: var(--fg-main);
-    }
-
-    .dt-bottom .dataTables_paginate {
-        float: none !important;
-        padding: 0 !important;
-    }
-
-    .dataTables_wrapper .dataTables_paginate .paginate_button {
-        border: none !important;
-        background: transparent !important;
-        border-radius: 6px !important;
-        padding: 5px 10px !important;
-        font-size: 13px;
-        font-variant-numeric: tabular-nums;
-        color: var(--fg-secondary) !important;
-    }
-
-    .dataTables_wrapper .dataTables_paginate .paginate_button:hover {
-        background: var(--bg-subtle) !important;
-        color: var(--fg-main) !important;
-    }
-
-    .dataTables_wrapper .dataTables_paginate .paginate_button.current {
-        background: var(--fg-main) !important;
-        color: #ffffff !important;
-        font-weight: 500;
-    }
-
-    .dataTables_wrapper .dataTables_paginate .paginate_button.disabled {
-        opacity: 0.35;
-    }
-
-    /* На мобильных и планшетах включаем горизонтальный скролл таблицы */
     @media (max-width: 992px) {
         .stock-table-wrap {
             overflow-x: auto;
         }
-        table#stock-table.dataTable thead th {
+        table#stock-table thead th {
             position: static;
         }
     }
 
     @media (max-width: 576px) {
-        .metrics-row {
-            gap: 12px 24px;
-        }
         .filter-input-wrap,
         select.toolbar-control {
             max-width: 100%;
@@ -432,56 +280,60 @@
 
 
     <!-- Единая панель фильтров -->
-    <div class="filters-toolbar">
+    <form class="filters-toolbar" method="get">
         <div class="filter-input-wrap">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="8"></circle>
                 <path d="m21 21-4.3-4.3"></path>
             </svg>
-            <input type="text" id="global-search" class="toolbar-control" placeholder="Поиск по названию, артикулу, коду...">
+            <input type="search" name="q" value="{{ query }}" class="toolbar-control" enterkeyhint="search"
+                   aria-label="Поиск товаров" placeholder="Поиск по названию, артикулу, коду...">
         </div>
 
-        <select class="column-filter toolbar-control" data-column="1" aria-label="Фильтр по бренду">
+        <select name="brand" class="toolbar-control" aria-label="Фильтр по бренду" onchange="this.form.requestSubmit()">
             <option value="">Все бренды</option>
-            {% for brand in brands %}
-                {% if brand %}
-                    <option value="{{ brand }}">{{ brand }}</option>
-                {% endif %}
+            {% for option in brands %}
+                <option value="{{ option }}"{% if option == brand %} selected{% endif %}>{{ option }}</option>
             {% endfor %}
         </select>
 
-        <form method="get">
-            <select name="warehouse" class="toolbar-control" aria-label="Фильтр по складу" onchange="this.form.submit()">
-                <option value="all"{% if all_warehouses %} selected{% endif %}>Все склады</option>
-                {% for w in warehouses %}
-                    <option value="{{ w.pk }}"{% if warehouse.pk == w.pk %} selected{% endif %}>{{ w.name }}</option>
-                {% endfor %}
-            </select>
-            <noscript><button type="submit" class="btn btn-primary">Показать</button></noscript>
-        </form>
+        <select name="warehouse" class="toolbar-control" aria-label="Фильтр по складу" onchange="this.form.requestSubmit()">
+            <option value="all"{% if all_warehouses %} selected{% endif %}>Все склады</option>
+            {% for w in warehouses %}
+                <option value="{{ w.pk }}"{% if warehouse.pk == w.pk %} selected{% endif %}>{{ w.name }}</option>
+            {% endfor %}
+        </select>
 
-        <button type="button" id="in-stock-toggle" class="filter-toggle" aria-pressed="false">
-            <span class="toggle-dot" aria-hidden="true"></span>
+        <label class="filter-toggle{% if in_stock %} is-active{% endif %}">
+            <input type="checkbox" name="in_stock" value="1"{% if in_stock %} checked{% endif %} onchange="this.form.requestSubmit()">
             Только в наличии
-        </button>
+        </label>
 
-        <button type="button" id="reset-filters" class="filter-reset">
-            Сбросить
-        </button>
-    </div>
+        <input type="hidden" name="sort" value="{{ sort }}">
+        <span id="stock-filter-reset"{% if not query and not brand and not in_stock %} hidden{% endif %}>
+            {% if query or brand or in_stock %}
+                <a class="filter-reset" href="{% querystring q=None brand=None in_stock=None page=None %}">Сбросить</a>
+            {% endif %}
+        </span>
+    </form>
 
+    <p id="stock-search-error" class="small text-danger" role="status" hidden></p>
+    <div id="stock-results">
     <div class="stock-table-wrap" tabindex="0" aria-label="Таблица остатков">
-        <table id="stock-table" class="display">
+        <table id="stock-table">
             <thead>
                 <tr>
-                    <th>Наименование</th>
-                    <th>Бренд</th>
-                    <th class="col-num">Остаток</th>
-                    <th class="col-num">Закупка</th>
-                    <th class="col-num">Продажа</th>
-                    <th class="col-num">Прибыль</th>
-                    <th>Код</th>
-                    <th>Артикул</th>
+                    {% for field, label in columns.items %}
+                        {% with descending="-"|add:field %}
+                        <th scope="col"{% if field == 'balance' or field == 'cost_price' or field == 'sale_price' or field == 'profit_per_unit' %} class="col-num"{% endif %}{% if sort == field %} aria-sort="ascending"{% elif sort == descending %} aria-sort="descending"{% endif %}>
+                            {% if sort == field %}
+                                <a href="{% querystring sort=descending page=None %}">{{ label }} ↑</a>
+                            {% else %}
+                                <a href="{% querystring sort=field page=None %}">{{ label }}{% if sort == descending %} ↓{% endif %}</a>
+                            {% endif %}
+                        </th>
+                        {% endwith %}
+                    {% endfor %}
                     <th>Склад</th>
                 </tr>
             </thead>
@@ -495,14 +347,14 @@
                         </a>
                     </td>
                     <td class="col-muted">{{ product.brand|default:"—" }}</td>
-                    <td class="col-num" data-order="{{ product.balance|default:0 }}" data-balance="{{ product.balance|default:0 }}">
+                    <td class="col-num">
                         <span class="stock-badge{% if not product.balance %} is-zero{% endif %}">
                             {{ product.balance|default:"0" }} шт
                         </span>
                     </td>
-                    <td class="col-num" data-order="{{ product.cost_price|default:0 }}">{{ product.cost_price|floatformat:2 }} ₽</td>
-                    <td class="col-num" data-order="{{ product.sale_price|default:0 }}">{{ product.sale_price|floatformat:2 }} ₽</td>
-                    <td class="col-num col-profit" data-order="{{ product.profit_per_unit|default:0 }}">{{ product.profit_per_unit|floatformat:2 }} ₽</td>
+                    <td class="col-num">{{ product.cost_price|floatformat:2 }} ₽</td>
+                    <td class="col-num">{{ product.sale_price|floatformat:2 }} ₽</td>
+                    <td class="col-num col-profit">{{ product.profit_per_unit|floatformat:2 }} ₽</td>
                     <td class="col-muted">{{ product.internal_code }}</td>
                     <td class="col-muted">{{ product.sku|default:"—" }}</td>
                     <td class="col-muted">{% if all_warehouses and warehouses %}Все склады{% else %}{{ warehouse.name|default:"Нет складов" }}{% endif %}</td>
@@ -515,88 +367,82 @@
             </tbody>
         </table>
     </div>
+    {% if page_obj.has_other_pages %}
+        <nav class="stock-pagination" aria-label="Страницы остатков">
+            <span>{{ page_obj.start_index }}–{{ page_obj.end_index }} из {{ page_obj.paginator.count }}</span>
+            <div class="d-flex align-items-center gap-2">
+                {% if page_obj.has_previous %}
+                    <a class="btn btn-outline-secondary btn-sm" href="{% querystring page=page_obj.previous_page_number %}">Назад</a>
+                {% endif %}
+                <span>{{ page_obj.number }} / {{ page_obj.paginator.num_pages }}</span>
+                {% if page_obj.has_next %}
+                    <a class="btn btn-outline-secondary btn-sm" href="{% querystring page=page_obj.next_page_number %}">Далее</a>
+                {% endif %}
+            </div>
+        </nav>
+    {% endif %}
+    </div>
 </div>
 
-<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
-<script src="https://cdn.datatables.net/1.13.8/js/jquery.dataTables.min.js"></script>
+{% endblock %}
 
+{% block extra_body %}
 <script>
-$(document).ready(function () {
-    var onlyInStock = false;
+    (() => {
+        const form = document.querySelector(".stock-page .filters-toolbar");
+        const search = form.elements.namedItem("q");
+        const error = document.getElementById("stock-search-error");
+        let timer;
+        let activeRequest;
 
-    $.fn.dataTable.ext.search.push(function (settings, data, dataIndex) {
-        if (!onlyInStock || settings.nTable.id !== 'stock-table') {
-            return true;
+        function cancelSearch() {
+            clearTimeout(timer);
+            activeRequest?.abort();
         }
-        var rowNode = settings.aoData[dataIndex].nTr;
-        var balanceCell = rowNode ? rowNode.querySelector('td[data-balance]') : null;
-        var balance = balanceCell ? parseFloat(balanceCell.getAttribute('data-balance')) : 0;
-        return balance > 0;
-    });
 
-    var table = $('#stock-table').DataTable({
-        pageLength: 50,
-        dom: 'rt<"dt-bottom"<"dt-bottom-left"li>p>',
-        language: {
-            processing: "Обработка...",
-            lengthMenu: "Показать _MENU_",
-            info: "_START_–_END_ из _TOTAL_",
-            infoEmpty: "Нет записей",
-            infoFiltered: "(из _MAX_)",
-            loadingRecords: "Загрузка...",
-            zeroRecords: "Совпадений не найдено",
-            emptyTable: "В таблице нет данных",
-            paginate: {
-                first: "«",
-                previous: "‹",
-                next: "›",
-                last: "»"
+        async function updateResults() {
+            const request = new AbortController();
+            activeRequest = request;
+            const url = new URL(form.action);
+            url.search = new URLSearchParams(new FormData(form));
+            error.hidden = true;
+
+            try {
+                const response = await fetch(url, { signal: request.signal });
+                if (response.redirected && !request.signal.aborted) {
+                    window.location.assign(response.url);
+                    return;
+                }
+                if (!response.ok) throw new Error("Поиск недоступен");
+                const page = new DOMParser().parseFromString(await response.text(), "text/html");
+                if (request.signal.aborted) return;
+
+                const results = page.getElementById("stock-results");
+                const reset = page.getElementById("stock-filter-reset");
+                if (!results || !reset) throw new Error("Результаты поиска отсутствуют");
+                document.getElementById("stock-results").replaceWith(results);
+                document.getElementById("stock-filter-reset").replaceWith(reset);
+                history.replaceState(history.state, "", url);
+            } catch {
+                if (!request.signal.aborted) {
+                    error.textContent = "Не удалось обновить результаты поиска.";
+                    error.hidden = false;
+                }
+            } finally {
+                if (activeRequest === request) activeRequest = undefined;
             }
         }
-    });
 
-    function updateResetVisibility() {
-        var hasSearch = $('#global-search').val().trim() !== '';
-        var hasSelect = false;
-        $('select.column-filter').each(function () {
-            if ($(this).val() !== '') hasSelect = true;
-        });
-        $('#reset-filters').toggleClass('is-visible', hasSearch || hasSelect || onlyInStock);
-    }
-
-    $('#global-search').on('input', function () {
-        table.search($(this).val()).draw();
-        updateResetVisibility();
-    });
-
-    $('select.column-filter').on('change', function () {
-        var columnIdx = $(this).data('column');
-        var val = $(this).val();
-
-        if (val) {
-            table.column(columnIdx).search('^' + $.fn.dataTable.util.escapeRegex(val) + '$', true, false).draw();
-        } else {
-            table.column(columnIdx).search('').draw();
+        function scheduleSearch() {
+            cancelSearch();
+            timer = setTimeout(updateResults, 300);
         }
-        updateResetVisibility();
-    });
 
-    $('#in-stock-toggle').on('click', function () {
-        onlyInStock = !onlyInStock;
-        $(this).toggleClass('is-active', onlyInStock).attr('aria-pressed', onlyInStock);
-        table.draw();
-        updateResetVisibility();
-    });
-
-    $('#reset-filters').on('click', function () {
-        $('#global-search').val('');
-        $('select.column-filter').val('');
-        onlyInStock = false;
-        $('#in-stock-toggle').removeClass('is-active').attr('aria-pressed', 'false');
-        table.search('').columns().search('').draw();
-        updateResetVisibility();
-    });
-});
+        search.addEventListener("input", event => {
+            if (!event.isComposing) scheduleSearch();
+        });
+        search.addEventListener("compositionend", scheduleSearch);
+        form.addEventListener("submit", cancelSearch);
+    })();
 </script>
-
 {% endblock %}

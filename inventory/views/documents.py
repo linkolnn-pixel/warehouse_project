@@ -42,6 +42,8 @@ def _document_return_url(request):
 
 
 def _document_detail_url(request, route, pk):
+    if not request.user.has_perm(f"inventory.view_{route.removesuffix('_detail')}"):
+        return reverse("stock_management")
     return url_with_return(reverse(route, kwargs={"pk": pk}), _document_return_url(request))
 
 
@@ -129,7 +131,7 @@ def receipt_create(request):
             else:
                 messages.success(request, f"Приход №{receipt.number} сохранён как черновик.")
 
-            return redirect("receipt_detail", pk=receipt.pk)
+            return redirect(_document_detail_url(request, "receipt_detail", receipt.pk))
     else:
         initial_data = {"warehouse": warehouse}
         if supplier_id:
@@ -234,7 +236,7 @@ def sale_create(request):
                 else:
                     messages.success(request, f"Продажа №{sale.number} сохранена как черновик.")
 
-                return redirect("sale_detail", pk=sale.pk)
+                return redirect(_document_detail_url(request, "sale_detail", sale.pk))
     else:
         initial_data = {"warehouse": warehouse}
         if customer_id:
@@ -392,6 +394,7 @@ def sale_post(request, pk):
 
 
 @login_required
+@permission_required("inventory.view_sale", raise_exception=True)
 def sale_detail(request, pk):
     sale = get_object_or_404(Sale, pk=pk)
     return render(request, "inventory/sale_detail.html", {"sale": sale, "back_url": _document_return_url(request)})
@@ -423,6 +426,7 @@ def receipt_post(request, pk):
 
 
 @login_required
+@permission_required("inventory.view_receipt", raise_exception=True)
 def receipt_detail(request, pk):
     receipt = get_object_or_404(Receipt, pk=pk)
     return render(

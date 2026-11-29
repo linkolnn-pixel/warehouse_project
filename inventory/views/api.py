@@ -25,15 +25,23 @@ class PostedDocumentConflict(APIException):
     default_detail = "Проведённый документ нельзя изменить или удалить."
 
 
-class DocumentPostingPermission(permissions.DjangoModelPermissions):
+class ViewModelPermissions(permissions.DjangoModelPermissions):
     perms_map = {
         **permissions.DjangoModelPermissions.perms_map,
+        "GET": ["%(app_label)s.view_%(model_name)s"],
+        "HEAD": ["%(app_label)s.view_%(model_name)s"],
+    }
+
+
+class DocumentPostingPermission(ViewModelPermissions):
+    perms_map = {
+        **ViewModelPermissions.perms_map,
         "POST": ["%(app_label)s.change_%(model_name)s"],
     }
 
 
 class DraftDocumentViewSet(ModelViewSet):
-    permission_classes = [permissions.DjangoModelPermissions]
+    permission_classes = [ViewModelPermissions]
 
     def get_object(self):
         if self.action in {"update", "partial_update", "destroy"}:
@@ -167,18 +175,10 @@ class SaleViewSet(DraftDocumentViewSet):
         )
 
 
-class CustomerPermissions(permissions.DjangoModelPermissions):
-    perms_map = {
-        **permissions.DjangoModelPermissions.perms_map,
-        "GET": ["%(app_label)s.view_%(model_name)s"],
-        "HEAD": ["%(app_label)s.view_%(model_name)s"],
-    }
-
-
 class CustomerViewSet(ModelViewSet):
     queryset = Customer.objects.all()
     serializer_class = CustomerSerializer
-    permission_classes = [CustomerPermissions]
+    permission_classes = [ViewModelPermissions]
 
     def get_queryset(self):
         queryset = super().get_queryset()
