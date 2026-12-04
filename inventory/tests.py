@@ -752,6 +752,27 @@ class InventoryWorkflowTests(TestCase):
         self.assertEqual(sum(point["revenue"] for point in month), sale.calculated_total)
         self.assertEqual(sum(point["profit"] for point in month), sale.net_profit)
 
+    def test_catalog_category_filter_includes_nested_subcategories(self):
+        root = Category.objects.create(name="Уход")
+        child = Category.objects.create(name="Лицо", parent=root)
+        grandchild = Category.objects.create(name="Кремы", parent=child)
+        other_root = Category.objects.create(name="Волосы")
+        root_product = Product.objects.create(name="Набор для ухода", category=root)
+        child_product = Product.objects.create(name="Маска для лица", category=child)
+        grandchild_product = Product.objects.create(name="Крем для лица", category=grandchild)
+        Product.objects.create(name="Шампунь", category=other_root)
+
+        url = reverse("products_catalog")
+        for category, expected in (
+            (root, [root_product, child_product, grandchild_product]),
+            (child, [child_product, grandchild_product]),
+            (grandchild, [grandchild_product]),
+        ):
+            with self.subTest(category=category.name):
+                response = self.client.get(url, {"cat": category.pk})
+                self.assertEqual(response.status_code, 200)
+                self.assertCountEqual(response.context["products"], expected)
+
     def test_catalog_mutations_and_customer_data_require_permissions(self):
         self.client.force_login(self.reader)
         self.assertEqual(self.client.get(reverse("products_catalog")).status_code, 200)
@@ -814,6 +835,24 @@ class InventoryWorkflowTests(TestCase):
 
 
 class ExcelImportTests(TestCase):
+    def test_import_saves_brand_without_assigning_category(self):
+        Category.objects.create(name="Existing brand")
+        workbook = Workbook()
+        workbook.active.append(("Наименование", "Закупочная цена", "Цена продажи", "Бренд"))
+        workbook.active.append(("First product", 10, 25, "  Existing brand  "))
+        workbook.active.append(("Second product", 20, 40, "New brand"))
+        workbook.active.append(("Third product", 30, 50, None))
+        source = BytesIO()
+        workbook.save(source)
+        source.seek(0)
+
+        self.assertEqual(import_products_from_excel(source), (3, 0))
+        self.assertEqual(
+            list(Product.objects.order_by("pk").values_list("brand", "category_id")),
+            [("Existing brand", None), ("New brand", None), (None, None)],
+        )
+        self.assertEqual(list(Category.objects.values_list("name", flat=True)), ["Existing brand"])
+
     def test_import_assigns_distinct_codes_and_keeps_sequence_in_sync(self):
         workbook = Workbook()
         sheet = workbook.active
