@@ -41,7 +41,7 @@ def products_catalog_view(request):
 
     if selected_cat_id:
         selected_category = get_object_or_404(Category, id=selected_cat_id)
-        products = products.filter(category=selected_category)
+        products = products.filter(category__in=selected_category.get_descendants(include_self=True))
 
     # Поиск
     query = request.GET.get("q", "").strip()
@@ -338,7 +338,6 @@ def upload_products(request):
             # ВЫЗЫВАЕМ СЕРВИС: передаем файл и получаем результат
             success_count, skip_count = import_products_from_excel(
                 file,
-                allow_new_categories=request.user.has_perm("inventory.add_category"),
                 allow_new_suppliers=request.user.has_perm("inventory.add_supplier"),
             )
 

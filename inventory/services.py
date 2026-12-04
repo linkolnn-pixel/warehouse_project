@@ -13,7 +13,6 @@ from .exceptions import (
     InventoryError,
 )
 from .models import (
-    Category,
     Product,
     ProductCodeSequence,
     Receipt,
@@ -38,7 +37,7 @@ def select_warehouse(warehouse_id=""):
 
 
 @transaction.atomic
-def import_products_from_excel(file_obj, *, allow_new_categories=True, allow_new_suppliers=True) -> tuple[int, int]:
+def import_products_from_excel(file_obj, *, allow_new_suppliers=True) -> tuple[int, int]:
     """
     Импорт товаров из Excel.
     Возвращает: (количество_созданных, количество_пропущенных)
@@ -65,8 +64,6 @@ def import_products_from_excel(file_obj, *, allow_new_categories=True, allow_new
         raise ExcelImportError(f"В файле не найдены колонки: {', '.join(missing)}")
 
     # Кэши существующих сущностей
-    categories_cache = {category.name: category for category in Category.objects.all()}
-
     suppliers_cache = {supplier.company_name: supplier for supplier in Supplier.objects.all()}
 
     existing_skus = set(Product.objects.exclude(sku="").values_list("sku", flat=True))
@@ -75,8 +72,9 @@ def import_products_from_excel(file_obj, *, allow_new_categories=True, allow_new
 
     products_to_create = []
     skip_count = 0
+    brand_max_length = Product._meta.get_field("brand").max_length
 
-    for _, row in df.iterrows():
+    for row_number, (_, row) in enumerate(df.iterrows(), start=2):
         # 1. Наименование
         name_raw = row.get("наименование")
 
@@ -169,13 +167,11 @@ def import_products_from_excel(file_obj, *, allow_new_categories=True, allow_new
             ):
                 pass
 
-        # 5. Категория / бренд
-        brand_raw = row.get(
-            "бренд",
-            row.get("category_name", ""),
-        )
-
-        brand_name = str(brand_raw).strip() if pd.notna(brand_raw) else ""
+        # 5. Бренд
+        brand_raw = row.get("бренд")
+        brand_name = (str(brand_raw).strip() or None) if pd.notna(brand_raw) else None
+        if brand_name and brand_max_length is not None and len(brand_name) > brand_max_length:
+            raise ExcelImportError(f"В строке {row_number} бренд длиннее {brand_max_length} символов.")
         # 6. Поставщик
         supplier_raw = row.get(
             "поставщик",
@@ -185,23 +181,7 @@ def import_products_from_excel(file_obj, *, allow_new_categories=True, allow_new
         supplier_name = (
             str(supplier_raw).strip() if pd.notna(supplier_raw) and str(supplier_raw).lower() != "nan" else ""
         )
-        # 7. Создаем / получаем категорию
-        category_obj = None
-
-        if brand_name:
-            category_obj = categories_cache.get(brand_name)
-
-            if category_obj is None:
-                if not allow_new_categories:
-                    raise ExcelImportError("Для создания категорий при импорте нужно право на добавление категорий.")
-                category_obj = Category.objects.create(
-                    name=brand_name,
-                    parent=None,
-                )
-
-                categories_cache[brand_name] = category_obj
-
-        # 8. Создаем / получаем поставщика
+        # 7. Создаем / получаем поставщика
         supplier_obj = None
 
         if supplier_name:
@@ -216,10 +196,10 @@ def import_products_from_excel(file_obj, *, allow_new_categories=True, allow_new
 
                 suppliers_cache[supplier_name] = supplier_obj
 
-        # 9. Формируем товар
+        # 8. Формируем товар
         product = Product(
             name=name,
-            category=category_obj,
+            brand=brand_name,
             supplier=supplier_obj,
             sku=sku,
             unit=final_unit,
@@ -238,7 +218,7 @@ def import_products_from_excel(file_obj, *, allow_new_categories=True, allow_new
 
         existing_names.add(name)
 
-    # 10. Массовое создание
+    # 9. Массовое создание
     if products_to_create:
         codes = ProductCodeSequence.reserve_codes(len(products_to_create))
         for product, code in zip(products_to_create, codes, strict=True):
