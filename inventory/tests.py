@@ -294,7 +294,7 @@ class FIFOStockTests(TestCase):
         self.assertEqual(item.total_cost, Decimal("16"))
         self.assertEqual(sale.net_profit, Decimal("43"))
 
-        with self.assertRaisesMessage(InventoryError, "отрицательный"):
+        with self.assertRaisesMessage(InventoryError, "расходится с учётным"):
             process_sale_unpost(sale)
 
         sale.refresh_from_db()
@@ -303,6 +303,26 @@ class FIFOStockTests(TestCase):
         self.assertFalse(StockLot.objects.filter(legacy_sale_item=item).exists())
         other_lot.refresh_from_db()
         self.assertEqual(other_lot.remaining_cost, 20)
+        self.assertEqual(self.product.get_balance(self.warehouse), 1)
+
+    def test_legacy_sale_before_first_receipt_can_be_canceled_and_reposted(self):
+        sale = Sale.objects.create(warehouse=self.warehouse, posted=True)
+        item = SaleItem.objects.create(sale=sale, product=self.product, quantity=2, sale_price=30, cost_price=8)
+        Transaction.objects.create(
+            type="OUT", product=self.product, warehouse=self.warehouse, sale=sale, quantity=2, date=sale.date
+        )
+        balance = StockBalance.objects.create(product=self.product, warehouse=self.warehouse, quantity=-2)
+        receipt = self.receive(3, "10", delivery="0.02")
+        self.assertEqual(self.product.get_balance(self.warehouse), 1)
+
+        process_sale_unpost(sale)
+        lot = StockLot.objects.get(balance=balance, receipt_item__receipt=receipt)
+        self.assertEqual((lot.remaining_quantity, lot.remaining_cost), (3, Decimal("30.02")))
+        self.assertEqual(self.product.get_balance(self.warehouse), 3)
+
+        process_sale_post(sale)
+        item.refresh_from_db()
+        self.assertEqual(item.fifo_cost, Decimal("20.01"))
         self.assertEqual(self.product.get_balance(self.warehouse), 1)
 
     def _legacy_stock(self):

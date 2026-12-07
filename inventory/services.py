@@ -583,21 +583,22 @@ def _replay_fifo(balance, canceled_sale_id):
                     projected[item.pk] = lot
                     queue.append(lot)
         else:
+            if isinstance(document, Sale) and document.pk == canceled_sale_id:
+                returned_quantity = document_quantity
+                continue
             quantity -= document_quantity
             if quantity < 0:
                 raise InventoryError(f"После операции «{document}» остаток по истории отрицательный.")
-            if isinstance(document, Sale) and document.pk == canceled_sale_id:
-                # Keep the original quantity check, but exclude this sale from the new layers.
-                returned_quantity = document_quantity
-                continue
             for item in items:
                 for _ in _consume_fifo(item, queue):
                     pass
                 while queue and not queue[0].remaining_quantity:
                     queue.popleft()
 
-    if quantity != balance.quantity:
-        raise InventoryError(f"Остаток по истории ({quantity}) расходится с учётным ({balance.quantity}).")
+    # Reconcile the stored balance with the original history before adding the return.
+    original_quantity = quantity - returned_quantity
+    if original_quantity != balance.quantity:
+        raise InventoryError(f"Остаток по истории ({original_quantity}) расходится с учётным ({balance.quantity}).")
 
     changes = []
     for lot in balance.lots.select_for_update().order_by("pk"):
