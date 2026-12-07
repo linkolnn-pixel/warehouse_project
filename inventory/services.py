@@ -1,8 +1,12 @@
+from collections import Counter, deque
+from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from hashlib import sha256
+from itertools import pairwise
 
 import pandas as pd
 from django.db import transaction
-from django.db.models import Case, Value, When
+from django.db.models import OuterRef, Prefetch, Subquery
 
 from .exceptions import (
     DocumentAlreadyPostedError,
@@ -232,6 +236,21 @@ def _money(value):
     return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _receipt_line_costs(receipt, items):
+    if receipt.delivery_cost < 0 or any(item.quantity <= 0 or item.cost_price < 0 for item in items):
+        raise InventoryError(f"Приход №{receipt.number}: неверное количество, цена закупки или стоимость доставки.")
+    total_goods = sum(item.total_cost for item in items)
+    weights = [item.total_cost if total_goods else item.quantity for item in items]
+    total_weight = sum(weights)
+    cumulative_weight = 0
+    allocated_delivery = Decimal("0")
+    for item, weight in zip(items, weights, strict=True):
+        cumulative_weight += weight
+        delivery_to_date = _money(receipt.delivery_cost * cumulative_weight / total_weight)
+        yield item, item.total_cost + delivery_to_date - allocated_delivery
+        allocated_delivery = delivery_to_date
+
+
 def _lock_products(items):
     ids = {item.product_id for item in items}
     products = Product.all_objects.select_for_update().filter(pk__in=ids).order_by("pk")
@@ -251,7 +270,7 @@ def process_receipt_post(receipt: Receipt) -> Receipt:
     if receipt.posted:
         raise DocumentAlreadyPostedError("Приход", receipt.number)
 
-    items = list(receipt.items.select_related("product").order_by("pk"))
+    items = list(receipt.items.select_for_update().select_related("product").order_by("pk"))
     if not items:
         raise EmptyDocumentError()
     if receipt.delivery_cost < 0:
@@ -263,25 +282,15 @@ def process_receipt_post(receipt: Receipt) -> Receipt:
             raise InventoryError(f"Цены товара «{item.product.name}» не могут быть отрицательными.")
 
     products = _lock_products(items)
-    total_goods = sum(item.total_cost for item in items)
-    weights = [item.total_cost if total_goods else item.quantity for item in items]
-    total_weight = sum(weights)
-    cumulative_weight = 0
-    allocated_delivery = Decimal("0")
     balances = {}
     lots = []
     movements = []
 
-    for item, weight in zip(items, weights, strict=True):
+    for item, lot_cost in _receipt_line_costs(receipt, items):
         product = products[item.product_id]
         if product.pk not in balances:
             balances[product.pk] = _get_balance(product.pk, receipt.warehouse_id)
         balance = balances[product.pk]
-
-        cumulative_weight += weight
-        delivery_to_date = _money(receipt.delivery_cost * cumulative_weight / total_weight)
-        lot_cost = item.total_cost + delivery_to_date - allocated_delivery
-        allocated_delivery = delivery_to_date
 
         # A legacy negative balance absorbs part of the new receipt.
         sellable = max(Decimal("0"), min(Decimal(item.quantity), balance.quantity + item.quantity))
@@ -322,33 +331,37 @@ def process_receipt_post(receipt: Receipt) -> Receipt:
 
 def _restore_receipt_prices(receipt, products, lots):
     by_product = {}
-    for lot in sorted(lots.values(), key=lambda lot: lot.pk):
+    for lot in sorted(lots.values(), key=lambda lot: lot.receipt_item_id):
         by_product.setdefault(lot.balance.product_id, []).append(lot)
 
     for product_id, canceled in by_product.items():
-        other_lots = StockLot.objects.filter(
-            balance__product_id=product_id, receipt_item__receipt__posted=True
-        ).select_related("receipt_item")
+        ordered_lots = _receipt_lots_in_order(
+            StockLot.objects.select_for_update().filter(
+                balance__product_id=product_id, receipt_item__receipt__posted=True
+            )
+        )
         previous_items = ReceiptItem.objects.filter(
             product_id=product_id, receipt__posted=True, receipt__date__lte=receipt.date, stocklot__isnull=True
         ).exclude(receipt=receipt)
         product = products[product_id]
-        _restore_receipt_price(product, "cost_price", canceled, other_lots, previous_items)
+        _restore_receipt_price(product, "cost_price", canceled, ordered_lots, previous_items)
         _restore_receipt_price(
             product,
             "sale_price",
             [lot for lot in canceled if lot.receipt_item.sale_price is not None],
-            other_lots.filter(receipt_item__sale_price__isnull=False),
+            [lot for lot in ordered_lots if lot.receipt_item.sale_price is not None],
             previous_items.filter(sale_price__isnull=False),
         )
 
 
-def _restore_receipt_price(product, field, canceled, other_lots, previous_items):
+def _restore_receipt_price(product, field, canceled, ordered_lots, previous_items):
     if not canceled:
         return
     first, last = canceled[0], canceled[-1]
     previous_field = f"previous_{field}"
-    newer = other_lots.filter(pk__gt=last.pk).order_by("pk").first()
+    first_index = ordered_lots.index(first)
+    last_index = ordered_lots.index(last)
+    newer = ordered_lots[last_index + 1] if last_index + 1 < len(ordered_lots) else None
     target = newer if newer is not None else product
     target_field = previous_field if newer is not None else field
     if getattr(target, target_field) != getattr(last.receipt_item, field):
@@ -357,7 +370,7 @@ def _restore_receipt_price(product, field, canceled, other_lots, previous_items)
     previous = getattr(first, previous_field)
     if previous is None:
         # Lots created before price snapshots can use an earlier posted receipt.
-        older = other_lots.filter(pk__lt=first.pk).order_by("-pk").first()
+        older = ordered_lots[first_index - 1] if first_index else None
         previous_item = (
             older.receipt_item if older else previous_items.order_by("-receipt__date", "-receipt_id", "-pk").first()
         )
@@ -387,7 +400,10 @@ def process_receipt_unpost(receipt: Receipt):
         lot = lots.get(item.pk)
         if lot is None:
             raise ValueError("Этот приход включён в начальный остаток FIFO. Отменить его проведение нельзя.")
-        if lot.remaining_quantity != item.quantity:
+        if (
+            lot.remaining_quantity != item.quantity
+            or StockAllocation.objects.select_for_update().filter(lot=lot).exists()
+        ):
             raise ValueError("Часть партии уже списана. Сначала отмените зависимые продажи.")
         if item.product_id not in balances:
             balances[item.product_id] = _get_balance(item.product_id, receipt.warehouse_id)
@@ -401,21 +417,263 @@ def process_receipt_unpost(receipt: Receipt):
     receipt.save(update_fields=["posted"])
 
 
-def _allocate_fifo(item, lots):
+def _consume_fifo(item, lots):
     needed = Decimal(item.quantity)
-    allocations = []
     for lot in lots:
         if not lot.remaining_quantity:
             continue
         quantity = min(needed, lot.remaining_quantity)
         cost = _money(lot.remaining_cost * quantity / lot.remaining_quantity)
-        allocations.append(StockAllocation(sale_item=item, lot=lot, quantity=quantity, cost=cost))
         lot.remaining_quantity -= quantity
         lot.remaining_cost -= cost
         needed -= quantity
+        yield lot, quantity, cost
         if not needed:
-            return allocations
+            return
     raise InventoryError(f"Остаток товара «{item.product.name}» не совпадает с остатком партий FIFO.")
+
+
+def _allocate_fifo(item, lots):
+    return [
+        StockAllocation(sale_item=item, lot=lot, quantity=quantity, cost=cost)
+        for lot, quantity, cost in _consume_fifo(item, lots)
+    ]
+
+
+def _fifo_order(dates, first_movement):
+    if len(first_movement) == len(dates):
+        return sorted(dates, key=first_movement.__getitem__)
+
+    dated = sorted(dates, key=dates.__getitem__)
+    if any(
+        dates[left] == dates[right] and (left not in first_movement or right not in first_movement)
+        for left, right in pairwise(dated)
+    ):
+        raise InventoryError("Неполный журнал не позволяет однозначно определить порядок документов.")
+
+    # Missing movements use document dates as boundaries. Between boundaries,
+    # the journal preserves the actual order, including backdated postings.
+    segment = 0
+    positions = {}
+    for key in dated:
+        if key in first_movement:
+            positions[key] = (segment, first_movement[key])
+        else:
+            positions[key] = (segment + 1, 0)
+            segment += 2
+    ordered = sorted(dated, key=positions.__getitem__)
+    recorded = [first_movement[key] for key in ordered if key in first_movement]
+    if recorded != sorted(recorded):
+        raise InventoryError("Даты документов без движений противоречат порядку проведения в журнале.")
+    return ordered
+
+
+def _receipt_lots_in_order(queryset):
+    lots = list(
+        queryset.select_related("receipt_item__receipt").annotate(
+            first_movement=Subquery(
+                Transaction.objects.filter(
+                    receipt_id=OuterRef("receipt_item__receipt_id"),
+                    product_id=OuterRef("balance__product_id"),
+                    warehouse_id=OuterRef("balance__warehouse_id"),
+                )
+                .order_by("pk")
+                .values("pk")[:1]
+            )
+        )
+    )
+    dates = {lot.receipt_item.receipt_id: lot.receipt_item.receipt.date for lot in lots}
+    first_movement = {lot.receipt_item.receipt_id: lot.first_movement for lot in lots if lot.first_movement is not None}
+    position = {receipt_id: index for index, receipt_id in enumerate(_fifo_order(dates, first_movement))}
+    return sorted(lots, key=lambda lot: (position[lot.receipt_item.receipt_id], lot.receipt_item_id))
+
+
+def _fifo_documents(balance):
+    product_id = balance.product_id
+    receipts = (
+        Receipt.objects.select_for_update()
+        .filter(
+            posted=True,
+            warehouse_id=balance.warehouse_id,
+            pk__in=ReceiptItem.objects.filter(product_id=product_id).values("receipt_id"),
+        )
+        .prefetch_related(Prefetch("items", queryset=ReceiptItem.objects.select_for_update().order_by("pk")))
+    )
+    sales = (
+        Sale.objects.select_for_update()
+        .filter(
+            posted=True,
+            warehouse_id=balance.warehouse_id,
+            pk__in=SaleItem.objects.filter(product_id=product_id).values("sale_id"),
+        )
+        .prefetch_related(
+            Prefetch(
+                "items",
+                queryset=SaleItem.objects.select_for_update().filter(product_id=product_id).order_by("pk"),
+            )
+        )
+    )
+    documents = {("IN", receipt.pk): receipt for receipt in receipts}
+    documents.update({("OUT", sale.pk): sale for sale in sales})
+    first_movement = {}
+    quantities = Counter()
+    movements = (
+        Transaction.objects.select_for_update()
+        .filter(product_id=product_id, warehouse_id=balance.warehouse_id)
+        .order_by("pk")
+    )
+    for movement in movements:
+        if (
+            movement.receipt_id is None
+            and movement.sale_id is None
+            and movement.type == "OUT"
+            and movement.quantity > 0
+        ):
+            key = ("OUT_WITHOUT_SALE", movement.pk)
+            documents[key] = movement
+            first_movement[key] = movement.pk
+            continue
+        key = (movement.type, movement.receipt_id or movement.sale_id)
+        if (
+            key not in documents
+            or bool(movement.receipt_id) != (movement.type == "IN")
+            or bool(movement.sale_id) != (movement.type == "OUT")
+            or movement.quantity <= 0
+        ):
+            raise InventoryError(f"Движение №{movement.pk} не связано с подходящим проведённым документом.")
+        first_movement.setdefault(key, movement.pk)
+        quantities[key] += movement.quantity
+
+    keys = _fifo_order({key: document.date for key, document in documents.items()}, first_movement)
+    for key in keys:
+        document = documents[key]
+        if isinstance(document, Transaction):
+            yield document, [document], document.quantity
+            continue
+        items = [item for item in document.items.all() if item.product_id == product_id]
+        quantity = sum(item.quantity for item in items)
+        if any(item.quantity <= 0 for item in items) or (key in quantities and quantities[key] != quantity):
+            raise InventoryError(f"Количество в документе №{document.number} и журнале расходится или недопустимо.")
+        yield document, items, quantity
+
+
+def _fifo_lot_changes(balance, *, canceled_sale_id=None):
+    try:
+        return _replay_fifo(balance, canceled_sale_id)
+    except InventoryError as exc:
+        raise InventoryError(f"Товар ID {balance.product_id}, склад ID {balance.warehouse_id}. {exc}") from exc
+
+
+def _replay_fifo(balance, canceled_sale_id):
+    queue = deque()
+    projected = {}
+    quantity = 0
+    returned_quantity = 0
+    for document, items, document_quantity in _fifo_documents(balance):
+        if isinstance(document, Receipt):
+            quantity += document_quantity
+            for item, cost in _receipt_line_costs(document, list(document.items.all())):
+                if item.product_id == balance.product_id:
+                    lot = StockLot(
+                        balance=balance,
+                        receipt_item=item,
+                        remaining_quantity=Decimal(item.quantity),
+                        remaining_cost=cost,
+                    )
+                    projected[item.pk] = lot
+                    queue.append(lot)
+        else:
+            quantity -= document_quantity
+            if quantity < 0:
+                raise InventoryError(f"После операции «{document}» остаток по истории отрицательный.")
+            if isinstance(document, Sale) and document.pk == canceled_sale_id:
+                # Keep the original quantity check, but exclude this sale from the new layers.
+                returned_quantity = document_quantity
+                continue
+            for item in items:
+                for _ in _consume_fifo(item, queue):
+                    pass
+                while queue and not queue[0].remaining_quantity:
+                    queue.popleft()
+
+    if quantity != balance.quantity:
+        raise InventoryError(f"Остаток по истории ({quantity}) расходится с учётным ({balance.quantity}).")
+
+    changes = []
+    for lot in balance.lots.select_for_update().order_by("pk"):
+        if lot.receipt_item_id is not None and lot.receipt_item_id not in projected:
+            raise InventoryError(f"Партия №{lot.pk} не связана с подходящим проведённым приходом.")
+        actual = projected.pop(lot.receipt_item_id, None)
+        old = (lot.remaining_quantity, lot.remaining_cost)
+        # Historic allocations can still reference an average-cost lot. Keep it as an empty record.
+        target = (actual.remaining_quantity, actual.remaining_cost) if actual else (Decimal("0"), Decimal("0"))
+        if old != target:
+            lot.remaining_quantity, lot.remaining_cost = target
+            changes.append((lot, *old))
+    new_lots = [lot for lot in projected.values() if lot.remaining_quantity]
+    if (
+        StockLot.objects.select_for_update()
+        .filter(receipt_item_id__in=[lot.receipt_item_id for lot in new_lots])
+        .exists()
+    ):
+        raise InventoryError("Партия одного из приходов привязана к другому остатку.")
+    changes.extend((lot, Decimal("0"), Decimal("0")) for lot in new_lots)
+    return changes, returned_quantity
+
+
+def _save_fifo_lots(changes):
+    existing = [lot for lot, _, _ in changes if lot.pk is not None]
+    StockLot.objects.bulk_create([lot for lot, _, _ in changes if lot.pk is None], batch_size=500)
+    StockLot.objects.bulk_update(existing, ["remaining_quantity", "remaining_cost"], batch_size=500)
+
+
+@dataclass(frozen=True)
+class FIFOPreview:
+    balances: int
+    lots: int
+    old_cost: Decimal
+    new_cost: Decimal
+    fingerprint: str
+
+
+@transaction.atomic
+def recalculate_fifo_cost(product_ids, *, confirmation: str | None = None) -> FIFOPreview:
+    # The product lock is shared with posting services. SQLite reserves the writer
+    # with BEGIN IMMEDIATE, including during the read-only preview.
+    locked_ids = list(
+        Product.all_objects.select_for_update().filter(pk__in=product_ids).order_by("pk").values_list("pk", flat=True)
+    )
+    balances = list(StockBalance.objects.select_for_update().filter(product_id__in=locked_ids).order_by("pk"))
+    changes = []
+    for balance in balances:
+        balance_changes, _ = _fifo_lot_changes(balance)
+        changes.extend(balance_changes)
+    plan = [
+        (
+            lot.pk,
+            lot.balance_id,
+            lot.receipt_item_id,
+            old_quantity,
+            old_cost,
+            lot.remaining_quantity,
+            lot.remaining_cost,
+        )
+        for lot, old_quantity, old_cost in changes
+    ]
+    fingerprint = sha256(
+        repr((locked_ids, [(balance.pk, balance.quantity) for balance in balances], plan)).encode()
+    ).hexdigest()
+    if confirmation is not None:
+        if confirmation != fingerprint:
+            raise InventoryError("Остатки или план изменились. Запустите предварительную проверку ещё раз.")
+        _save_fifo_lots(changes)
+    return FIFOPreview(
+        balances=len(balances),
+        lots=len(changes),
+        old_cost=sum((old_cost for _, _, old_cost in changes), Decimal("0")),
+        new_cost=sum((lot.remaining_cost for lot, _, _ in changes), Decimal("0")),
+        fingerprint=fingerprint,
+    )
 
 
 @transaction.atomic
@@ -424,7 +682,7 @@ def process_sale_post(sale: Sale) -> Sale:
     if sale.posted:
         raise DocumentAlreadyPostedError("Продажа", sale.number)
 
-    items = list(sale.items.select_related("product").order_by("pk"))
+    items = list(sale.items.select_for_update().select_related("product").order_by("pk"))
     if not items:
         raise EmptyDocumentError()
     quantities: dict[int, int] = {}
@@ -441,27 +699,17 @@ def process_sale_post(sale: Sale) -> Sale:
         if quantity > balance.quantity:
             raise InsufficientStockError(products[product_id].name, balance.quantity, quantity)
         balances[product_id] = balance
-        lots_by_product[product_id] = list(
-            balance.lots.select_for_update()
-            .filter(remaining_quantity__gt=0)
-            .order_by(Case(When(receipt_item__isnull=True, then=Value(0)), default=Value(1)), "pk")
-        )
+        available = balance.lots.select_for_update().filter(remaining_quantity__gt=0)
+        if available.filter(receipt_item__isnull=True).exists():
+            changes, _ = _fifo_lot_changes(balance)
+            _save_fifo_lots(changes)
+        lots_by_product[product_id] = _receipt_lots_in_order(available.filter(receipt_item__isnull=False))
         balance.quantity -= quantity
 
     allocations = []
     movements = []
     for item in items:
-        lots = lots_by_product[item.product_id]
-        returned = next(
-            (
-                lot
-                for lot in lots
-                if lot.legacy_sale_item_id == item.pk
-                and lot.legacy_sale_quantity == lot.remaining_quantity == item.quantity
-            ),
-            None,
-        )
-        consumed = _allocate_fifo(item, [returned] if returned else lots)
+        consumed = _allocate_fifo(item, lots_by_product[item.product_id])
         item.fifo_cost = sum(allocation.cost for allocation in consumed)
         item.cost_price = _money(item.fifo_cost / item.quantity)
         allocations.extend(consumed)
@@ -496,49 +744,26 @@ def process_sale_unpost(sale: Sale):
     if not sale.posted:
         raise ValueError(f"Продажа №{sale.number} не проведена.")
 
-    items = list(sale.items.order_by("pk"))
+    items = list(sale.items.select_for_update().order_by("pk"))
+    if not items:
+        raise EmptyDocumentError()
     _lock_products(items)
-    balances = {}
-    opening_lots = []
-    restored_lots: dict[int, StockLot] = {}
-    allocations = StockAllocation.objects.filter(sale_item__sale=sale)
-    allocations_by_item: dict[int, list[StockAllocation]] = {}
-    for allocation in allocations.select_related("lot"):
-        allocations_by_item.setdefault(allocation.sale_item_id, []).append(allocation)
-
+    quantities: Counter[int] = Counter()
     for item in items:
-        if item.product_id not in balances:
-            balances[item.product_id] = _get_balance(item.product_id, sale.warehouse_id)
-        balance = balances[item.product_id]
-        if item.fifo_cost is None:
-            # Legacy sales have no traceable lot; use their stored unit cost.
-            sellable = max(Decimal("0"), min(Decimal(item.quantity), balance.quantity + item.quantity))
-            if sellable:
-                opening_lots.append(
-                    StockLot(
-                        balance=balance,
-                        remaining_quantity=sellable,
-                        remaining_cost=_money(sellable * item.cost_price),
-                        legacy_sale_item=item,
-                        legacy_sale_quantity=item.quantity,
-                    )
-                )
-        else:
-            consumed = allocations_by_item.get(item.pk, [])
-            if sum(allocation.quantity for allocation in consumed) != item.quantity:
-                raise ValueError("Списания FIFO этой продажи не совпадают с количеством товаров.")
-            for allocation in consumed:
-                lot = restored_lots.setdefault(allocation.lot_id, allocation.lot)
-                lot.remaining_quantity += allocation.quantity
-                lot.remaining_cost += allocation.cost
-        balance.quantity += item.quantity
-        item.fifo_cost = None
+        quantities[item.product_id] += item.quantity
+    balances = []
+    for product_id, quantity in quantities.items():
+        balance = _get_balance(product_id, sale.warehouse_id)
+        changes, returned_quantity = _fifo_lot_changes(balance, canceled_sale_id=sale.pk)
+        if returned_quantity != quantity or quantity <= 0:
+            raise InventoryError(f"Не удалось подтвердить количество для отмены продажи №{sale.number}.")
+        _save_fifo_lots(changes)
+        balance.quantity += returned_quantity
+        balances.append(balance)
 
-    StockBalance.objects.bulk_update(balances.values(), ["quantity"])
-    StockLot.objects.bulk_create(opening_lots)
-    StockLot.objects.bulk_update(restored_lots.values(), ["remaining_quantity", "remaining_cost"])
-    allocations.delete()
-    SaleItem.objects.bulk_update(items, ["fifo_cost"])
+    StockBalance.objects.bulk_update(balances, ["quantity"])
+    StockAllocation.objects.filter(sale_item__sale=sale).delete()
+    sale.items.update(fifo_cost=None)
     Transaction.objects.filter(sale=sale).delete()
     sale.posted = False
     sale.save(update_fields=["posted"])

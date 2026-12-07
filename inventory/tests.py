@@ -2,8 +2,10 @@ from datetime import timedelta
 from decimal import Decimal
 from io import BytesIO
 
+from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
+from django.contrib.messages import get_messages
 from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -37,6 +39,7 @@ from inventory.services import (
     process_receipt_unpost,
     process_sale_post,
     process_sale_unpost,
+    recalculate_fifo_cost,
 )
 from inventory.views.analytics import _sales_periods
 
@@ -283,7 +286,7 @@ class FIFOStockTests(TestCase):
         process_receipt_unpost(second)
         self.assertEqual(self.product.get_balance(self.warehouse), 3)
 
-    def test_legacy_sale_keeps_saved_cost_and_returns_stock_at_that_cost(self):
+    def test_legacy_sale_without_confirmed_history_cannot_return_average_cost(self):
         balance = StockBalance.objects.create(product=self.product, warehouse=self.warehouse, quantity=1)
         other_lot = StockLot.objects.create(balance=balance, remaining_quantity=1, remaining_cost=20)
         sale = Sale.objects.create(warehouse=self.warehouse, delivery_expense=1, posted=True)
@@ -291,20 +294,178 @@ class FIFOStockTests(TestCase):
         self.assertEqual(item.total_cost, Decimal("16"))
         self.assertEqual(sale.net_profit, Decimal("43"))
 
-        process_sale_unpost(sale)
+        with self.assertRaisesMessage(InventoryError, "отрицательный"):
+            process_sale_unpost(sale)
 
-        restored = StockLot.objects.get(legacy_sale_item=item)
-        self.assertEqual(restored.remaining_quantity, 2)
-        self.assertEqual(restored.remaining_cost, Decimal("16"))
-        self.assertEqual(self.product.get_balance(self.warehouse), 3)
-
-        process_sale_post(sale)
-
+        sale.refresh_from_db()
+        self.assertTrue(sale.posted)
         self.assertEqual(sale.net_profit, Decimal("43"))
-        self.assertEqual(StockAllocation.objects.get(sale_item=item).lot_id, restored.pk)
+        self.assertFalse(StockLot.objects.filter(legacy_sale_item=item).exists())
         other_lot.refresh_from_db()
         self.assertEqual(other_lot.remaining_cost, 20)
         self.assertEqual(self.product.get_balance(self.warehouse), 1)
+
+    def _legacy_stock(self):
+        receipt = self.receive(3, "10", delivery="0.02")
+        balance = StockBalance.objects.get(product=self.product, warehouse=self.warehouse)
+        StockLot.objects.get(receipt_item__receipt=receipt).delete()
+
+        old_sale = Sale.objects.create(warehouse=self.warehouse, posted=True)
+        SaleItem.objects.create(sale=old_sale, product=self.product, quantity=1, sale_price=30, cost_price=8)
+        Transaction.objects.create(
+            type="OUT", product=self.product, warehouse=self.warehouse, sale=old_sale, quantity=1, date=old_sale.date
+        )
+
+        newer_receipt = self.receive(2, "20")
+        newer_sale = Sale.objects.create(warehouse=self.warehouse, posted=True)
+        newer_line = SaleItem.objects.create(
+            sale=newer_sale, product=self.product, quantity=1, sale_price=30, cost_price=8, fifo_cost=8
+        )
+        Transaction.objects.create(
+            type="OUT",
+            product=self.product,
+            warehouse=self.warehouse,
+            sale=newer_sale,
+            quantity=1,
+            date=newer_sale.date,
+        )
+        opening = StockLot.objects.create(balance=balance, remaining_quantity=1, remaining_cost=8)
+        StockAllocation.objects.create(lot=opening, sale_item=newer_line, quantity=1, cost=8)
+        StockBalance.objects.filter(pk=balance.pk).update(quantity=3)
+        return receipt, newer_receipt, old_sale, newer_sale, opening
+
+    def test_recalculate_revalues_remaining_stock_without_changing_posted_sales(self):
+        receipt, newer_receipt, old_sale, newer_sale, opening = self._legacy_stock()
+        other_warehouse = Warehouse.objects.create(name="Other")
+        self.receive(2, "5", warehouse=other_warehouse)
+        self.product.refresh_from_db()
+        prices = (self.product.cost_price, self.product.sale_price)
+        sales_before = list(SaleItem.objects.order_by("pk").values())
+        allocations_before = list(StockAllocation.objects.order_by("pk").values())
+        movements_before = list(Transaction.objects.order_by("pk").values())
+
+        preview = recalculate_fifo_cost([self.product.pk])
+        opening.refresh_from_db()
+        self.assertEqual((opening.remaining_quantity, opening.remaining_cost), (1, 8))
+        self.assertEqual((preview.balances, preview.lots, preview.old_cost, preview.new_cost), (2, 2, 8, 10))
+        recalculate_fifo_cost([self.product.pk], confirmation=preview.fingerprint)
+        opening.refresh_from_db()
+        self.assertEqual((opening.remaining_quantity, opening.remaining_cost), (0, 0))
+        lot = StockLot.objects.get(receipt_item__receipt=receipt)
+        self.assertEqual((lot.remaining_quantity, lot.remaining_cost), (1, 10))
+        self.assertEqual(self.product.get_balance(self.warehouse), 3)
+        self.assertEqual(StockLot.objects.get(balance__warehouse=other_warehouse).remaining_cost, 10)
+        self.assertEqual(list(SaleItem.objects.order_by("pk").values()), sales_before)
+        self.assertEqual(list(StockAllocation.objects.order_by("pk").values()), allocations_before)
+        self.assertEqual(list(Transaction.objects.order_by("pk").values()), movements_before)
+        self.assertEqual((old_sale.net_profit, newer_sale.net_profit), (22, 22))
+        self.product.refresh_from_db()
+        self.assertEqual((self.product.cost_price, self.product.sale_price), prices)
+
+        current = list(StockLot.objects.order_by("pk").values())
+        repeat = recalculate_fifo_cost([self.product.pk])
+        self.assertEqual(repeat.lots, 0)
+        recalculate_fifo_cost([self.product.pk], confirmation=repeat.fingerprint)
+        self.assertEqual(list(StockLot.objects.order_by("pk").values()), current)
+        self.assertGreater(lot.pk, StockLot.objects.get(receipt_item__receipt=newer_receipt).pk)
+
+        sale = Sale.objects.create(warehouse=self.warehouse)
+        line = SaleItem.objects.create(sale=sale, product=self.product, quantity=1, sale_price=30)
+        process_sale_post(sale)
+        self.assertEqual(StockAllocation.objects.get(sale_item=line).lot_id, lot.pk)
+
+    def test_cancel_and_repost_legacy_sale_reuses_receipt_layers(self):
+        receipt, _, sale, later_sale, opening = self._legacy_stock()
+        Transaction.objects.filter(receipt=receipt).delete()
+        line = sale.items.get()
+        for _ in range(3):
+            process_sale_unpost(sale)
+            self.assertEqual(self.product.get_balance(self.warehouse), 4)
+            lot = StockLot.objects.get(receipt_item__receipt=receipt)
+            self.assertEqual((lot.remaining_quantity, lot.remaining_cost), (2, Decimal("20.01")))
+            self.assertFalse(StockAllocation.objects.filter(sale_item=line).exists())
+            process_sale_post(sale)
+            line.refresh_from_db()
+            self.assertEqual(line.fifo_cost, Decimal("10.01"))
+            self.assertEqual(StockAllocation.objects.get(sale_item=line).lot_id, lot.pk)
+            self.assertEqual(self.product.get_balance(self.warehouse), 3)
+            self.assertEqual(StockLot.objects.count(), 3)
+            self.assertEqual(later_sale.net_profit, 22)
+        opening.refresh_from_db()
+        self.assertEqual((opening.remaining_quantity, opening.remaining_cost), (0, 0))
+
+    def test_repost_repairs_preexisting_average_cost_return(self):
+        receipt = self.receive(3, "10", delivery="0.02")
+        balance = StockBalance.objects.get(product=self.product, warehouse=self.warehouse)
+        StockLot.objects.get(receipt_item__receipt=receipt).delete()
+        sale = Sale.objects.create(warehouse=self.warehouse)
+        line = SaleItem.objects.create(sale=sale, product=self.product, quantity=2, sale_price=30, cost_price=8)
+        old_return = StockLot.objects.create(
+            balance=balance, remaining_quantity=2, remaining_cost=16, legacy_sale_item=line, legacy_sale_quantity=2
+        )
+        StockLot.objects.create(balance=balance, remaining_quantity=1, remaining_cost=8)
+        process_sale_post(sale)
+        line.refresh_from_db()
+        old_return.refresh_from_db()
+        self.assertEqual(line.fifo_cost, Decimal("20.01"))
+        self.assertEqual(StockAllocation.objects.get(sale_item=line).lot.receipt_item.receipt, receipt)
+        self.assertEqual(old_return.remaining_quantity, 0)
+
+    def test_fifo_admin_requires_confirmation_and_rejects_a_stale_plan(self):
+        _, _, _, _, opening = self._legacy_stock()
+        self.client.force_login(get_user_model().objects.create_superuser(username="fifo-admin"))
+        url = reverse("admin:inventory_product_changelist")
+        action = {"action": "recalculate_fifo", ACTION_CHECKBOX_NAME: str(self.product.pk)}
+        preview = self.client.post(url, {**action, "index": "0"})
+        self.assertContains(preview, "Подтвердить пересчёт")
+        opening.refresh_from_db()
+        self.assertEqual(opening.remaining_cost, 8)
+
+        StockLot.objects.filter(pk=opening.pk).update(remaining_cost=9)
+        stale = self.client.post(url, {**action, "fifo_confirmation": preview.context["confirmation"]})
+        self.assertEqual(stale.status_code, 302)
+        self.assertTrue(any("план изменились" in str(message) for message in get_messages(stale.wsgi_request)))
+        opening.refresh_from_db()
+        self.assertEqual(opening.remaining_cost, 9)
+
+        fresh = self.client.post(url, {**action, "index": "0"})
+        applied = self.client.post(url, {**action, "fifo_confirmation": fresh.context["confirmation"]})
+        self.assertEqual(applied.status_code, 302)
+        opening.refresh_from_db()
+        self.assertEqual(opening.remaining_cost, 0)
+
+    def test_recalculate_preserves_all_lots_if_another_balance_has_insufficient_history(self):
+        _, _, _, _, opening = self._legacy_stock()
+        other_product = Product.objects.create(name="Second FIFO product")
+        receipt = Receipt.objects.create(warehouse=self.warehouse)
+        ReceiptItem.objects.create(receipt=receipt, product=other_product, quantity=1, cost_price=5)
+        process_receipt_post(receipt)
+        products = [self.product.pk, other_product.pk]
+        preview = recalculate_fifo_cost(products)
+        StockBalance.objects.filter(product=other_product).update(quantity=2)
+        before = list(StockLot.objects.order_by("pk").values())
+
+        with self.assertRaisesMessage(InventoryError, "расходится с учётным"):
+            recalculate_fifo_cost(products, confirmation=preview.fingerprint)
+
+        self.assertEqual(list(StockLot.objects.order_by("pk").values()), before)
+        opening.refresh_from_db()
+        self.assertEqual(opening.remaining_cost, 8)
+
+    def test_recalculate_includes_stock_issue_without_sale_and_rejects_unknown_purchase_cost(self):
+        receipt = self.receive(3, "10", delivery="0.02")
+        issue = Transaction.objects.create(type="OUT", product=self.product, warehouse=self.warehouse, quantity=1)
+        StockBalance.objects.filter(product=self.product).update(quantity=2)
+        preview = recalculate_fifo_cost([self.product.pk])
+        recalculate_fifo_cost([self.product.pk], confirmation=preview.fingerprint)
+        lot = StockLot.objects.get(receipt_item__receipt=receipt)
+        self.assertEqual((lot.remaining_quantity, lot.remaining_cost), (2, Decimal("20.01")))
+        self.assertEqual(self.product.get_balance(self.warehouse), 2)
+        self.assertTrue(Transaction.objects.filter(pk=issue.pk).exists())
+
+        purchase = Transaction.objects.create(type="IN", product=self.product, warehouse=self.warehouse, quantity=1)
+        with self.assertRaisesMessage(InventoryError, f"Движение №{purchase.pk}"):
+            recalculate_fifo_cost([self.product.pk])
 
     def test_canceling_an_older_receipt_preserves_current_prices_and_relinks_history(self):
         Product.objects.filter(pk=self.product.pk).update(cost_price=5, sale_price=15)
@@ -438,9 +599,12 @@ class InventoryWorkflowTests(TestCase):
         self.assertEqual(sale.items.get().quantity, 3)
 
     def test_api_keeps_legacy_sale_item_when_the_same_items_are_sent_again(self):
-        sale = Sale.objects.create(warehouse=self.warehouse, posted=True)
+        sale = Sale.objects.create(warehouse=self.warehouse)
         line = SaleItem.objects.create(sale=sale, product=self.product, quantity=1, sale_price=20, cost_price=8)
-        process_sale_unpost(sale)
+        balance = StockBalance.objects.create(warehouse=self.warehouse, product=self.product, quantity=1)
+        StockLot.objects.create(
+            balance=balance, remaining_quantity=1, remaining_cost=8, legacy_sale_item=line, legacy_sale_quantity=1
+        )
         url = f"/api/sales/{sale.pk}/"
         update = self.client.patch(
             url,

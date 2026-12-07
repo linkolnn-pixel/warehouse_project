@@ -1,0 +1,25 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+  <p>Проверено складских остатков: {{ preview.balances }}.</p>
+  <p>Партии к изменению или созданию: {{ preview.lots }}.</p>
+  {% if preview.lots %}
+    <p>Общая себестоимость изменяемых партий: {{ preview.old_cost|floatformat:2 }} ₽.
+       После пересчёта: {{ preview.new_cost|floatformat:2 }} ₽.</p>
+    <form method="post">
+      {% csrf_token %}
+      {% for pk in selection %}
+        <input type="hidden" name="{{ action_checkbox_name }}" value="{{ pk }}">
+      {% endfor %}
+      <input type="hidden" name="action" value="recalculate_fifo">
+      <input type="hidden" name="select_across" value="{{ select_across }}">
+      <input type="hidden" name="fifo_confirmation" value="{{ confirmation }}">
+      <div class="submit-row">
+        <input type="submit" value="Подтвердить пересчёт" class="default">
+        <a href="{{ return_url }}">Отмена</a>
+      </div>
+    </form>
+  {% else %}
+    <p>Себестоимость FIFO уже актуальна.</p>
+    <a href="{{ return_url }}">Вернуться к товарам</a>
+  {% endif %}
+{% endblock %}

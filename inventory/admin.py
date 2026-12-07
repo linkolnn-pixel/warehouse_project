@@ -1,9 +1,13 @@
 from django.contrib import admin, messages
-from django.db import transaction
+from django.contrib.admin import helpers
+from django.core import signing
+from django.db import OperationalError, transaction
 from django.db.models import Sum
+from django.template.response import TemplateResponse
 
+from .exceptions import InventoryError
 from .models import Category, Customer, Product, Sale, SaleItem, StockBalance, Supplier, Transaction, Warehouse
-from .services import process_sale_post, process_sale_unpost
+from .services import process_sale_post, process_sale_unpost, recalculate_fifo_cost
 
 
 @admin.register(Warehouse)
@@ -71,9 +75,54 @@ def recalculate_stock(modeladmin, request, queryset):
         )
 
 
+FIFO_CONFIRMATION_SALT = "inventory.admin.recalculate_fifo"
+
+
+@admin.action(permissions=["change"], description="Пересчитать себестоимость FIFO")
+def recalculate_fifo(modeladmin, request, queryset):
+    token = request.POST.get("fifo_confirmation")
+    try:
+        confirmation = None
+        if token is not None:
+            signed = signing.loads(token, salt=FIFO_CONFIRMATION_SALT)
+            if signed["user"] != request.user.pk:
+                raise signing.BadSignature
+            confirmation = signed["plan"]
+        preview = recalculate_fifo_cost(queryset.order_by().values("pk"), confirmation=confirmation)
+    except signing.BadSignature:
+        modeladmin.message_user(
+            request, "Подтверждение недействительно. Повторите предварительную проверку.", messages.ERROR
+        )
+        return None
+    except InventoryError as exc:
+        modeladmin.message_user(request, str(exc), messages.ERROR)
+        return None
+    except OperationalError:
+        modeladmin.message_user(request, "Не удалось получить доступ к остаткам. Повторите проверку.", messages.ERROR)
+        return None
+
+    if confirmation is not None:
+        modeladmin.message_user(request, f"Пересчёт FIFO выполнен. Изменено партий: {preview.lots}.", messages.SUCCESS)
+        return None
+
+    context = {
+        **modeladmin.admin_site.each_context(request),
+        "title": "Пересчитать себестоимость FIFO",
+        "preview": preview,
+        "selection": request.POST.getlist(helpers.ACTION_CHECKBOX_NAME),
+        "action_checkbox_name": helpers.ACTION_CHECKBOX_NAME,
+        "select_across": request.POST.get("select_across", "0"),
+        "return_url": request.get_full_path(),
+        "confirmation": signing.dumps(
+            {"user": request.user.pk, "plan": preview.fingerprint}, salt=FIFO_CONFIRMATION_SALT
+        ),
+    }
+    return TemplateResponse(request, "admin/inventory/product/recalculate_fifo_confirmation.html", context)
+
+
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
-    actions = [recalculate_stock]
+    actions = [recalculate_stock, recalculate_fifo]
     list_display = (
         "internal_code",
         "sku",
