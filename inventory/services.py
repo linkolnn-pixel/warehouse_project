@@ -417,8 +417,8 @@ def process_receipt_unpost(receipt: Receipt):
     receipt.save(update_fields=["posted"])
 
 
-def _consume_fifo(item, lots):
-    needed = Decimal(item.quantity)
+def _consume_fifo(item, lots, *, quantity=None):
+    needed = Decimal(item.quantity if quantity is None else quantity)
     for lot in lots:
         if not lot.remaining_quantity:
             continue
@@ -526,10 +526,10 @@ def _fifo_documents(balance):
         if (
             movement.receipt_id is None
             and movement.sale_id is None
-            and movement.type == "OUT"
+            and movement.type in {"IN", "OUT"}
             and movement.quantity > 0
         ):
-            key = ("OUT_WITHOUT_SALE", movement.pk)
+            key = (f"{movement.type}_UNLINKED", movement.pk)
             documents[key] = movement
             first_movement[key] = movement.pk
             continue
@@ -567,38 +567,58 @@ def _fifo_lot_changes(balance, *, canceled_sale_id=None):
 def _replay_fifo(balance, canceled_sale_id):
     queue = deque()
     projected = {}
+    unpriced = []
     quantity = 0
     returned_quantity = 0
     for document, items, document_quantity in _fifo_documents(balance):
         if isinstance(document, Receipt):
-            quantity += document_quantity
             for item, cost in _receipt_line_costs(document, list(document.items.all())):
                 if item.product_id == balance.product_id:
+                    # Match receipt posting: units that cover a shortage are already consumed.
+                    sellable = max(0, min(item.quantity, quantity + item.quantity))
+                    quantity += item.quantity
                     lot = StockLot(
                         balance=balance,
                         receipt_item=item,
-                        remaining_quantity=Decimal(item.quantity),
-                        remaining_cost=cost,
+                        remaining_quantity=Decimal(sellable),
+                        remaining_cost=_money(cost * sellable / item.quantity),
                     )
                     projected[item.pk] = lot
-                    queue.append(lot)
+                    if sellable:
+                        queue.append(lot)
+        elif isinstance(document, Transaction) and document.type == "IN":
+            sellable = max(0, min(document_quantity, quantity + document_quantity))
+            quantity += document_quantity
+            if sellable:
+                # Track these units in FIFO order without assigning a purchase price.
+                # The plan is rejected if any of them remain.
+                lot = StockLot(remaining_quantity=Decimal(sellable), remaining_cost=Decimal("0"))
+                unpriced.append((document.pk, lot))
+                queue.append(lot)
         else:
             if isinstance(document, Sale) and document.pk == canceled_sale_id:
                 returned_quantity = document_quantity
                 continue
-            quantity -= document_quantity
-            if quantity < 0:
-                raise InventoryError(f"После операции «{document}» остаток по истории отрицательный.")
             for item in items:
-                for _ in _consume_fifo(item, queue):
-                    pass
-                while queue and not queue[0].remaining_quantity:
-                    queue.popleft()
+                available = max(0, min(item.quantity, quantity))
+                if available:
+                    for _ in _consume_fifo(item, queue, quantity=available):
+                        pass
+                    while queue and not queue[0].remaining_quantity:
+                        queue.popleft()
+                quantity -= item.quantity
 
     # Reconcile the stored balance with the original history before adding the return.
     original_quantity = quantity - returned_quantity
     if original_quantity != balance.quantity:
         raise InventoryError(f"Остаток по истории ({original_quantity}) расходится с учётным ({balance.quantity}).")
+    if quantity < 0:
+        raise InventoryError(f"В конце истории не хватает {abs(quantity)} шт. для покрытия списаний.")
+    for movement_id, lot in unpriced:
+        if lot.remaining_quantity:
+            raise InventoryError(
+                f"Движение №{movement_id}: в остатке {lot.remaining_quantity} шт. без подтверждённой закупочной цены."
+            )
 
     changes = []
     for lot in balance.lots.select_for_update().order_by("pk"):

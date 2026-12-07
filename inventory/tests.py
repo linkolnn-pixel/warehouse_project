@@ -314,6 +314,7 @@ class FIFOStockTests(TestCase):
         balance = StockBalance.objects.create(product=self.product, warehouse=self.warehouse, quantity=-2)
         receipt = self.receive(3, "10", delivery="0.02")
         self.assertEqual(self.product.get_balance(self.warehouse), 1)
+        self.assertEqual(recalculate_fifo_cost([self.product.pk]).lots, 0)
 
         process_sale_unpost(sale)
         lot = StockLot.objects.get(balance=balance, receipt_item__receipt=receipt)
@@ -324,6 +325,26 @@ class FIFOStockTests(TestCase):
         item.refresh_from_db()
         self.assertEqual(item.fifo_cost, Decimal("20.01"))
         self.assertEqual(self.product.get_balance(self.warehouse), 1)
+
+    def test_fifo_can_replay_a_consumed_unpriced_receipt_but_cannot_return_it(self):
+        balance = StockBalance.objects.create(product=self.product, warehouse=self.warehouse, quantity=0)
+        movement = Transaction.objects.create(type="IN", product=self.product, warehouse=self.warehouse, quantity=1)
+        sale = Sale.objects.create(warehouse=self.warehouse, posted=True)
+        item = SaleItem.objects.create(sale=sale, product=self.product, quantity=1, sale_price=30, cost_price=8)
+        Transaction.objects.create(
+            type="OUT", product=self.product, warehouse=self.warehouse, sale=sale, quantity=1, date=sale.date
+        )
+        self.receive(2, "10")
+        self.assertEqual(recalculate_fifo_cost([self.product.pk]).lots, 0)
+
+        with self.assertRaisesMessage(InventoryError, f"Движение №{movement.pk}"):
+            process_sale_unpost(sale)
+        sale.refresh_from_db()
+        item.refresh_from_db()
+        balance.refresh_from_db()
+        self.assertTrue(sale.posted)
+        self.assertEqual(item.cost_price, 8)
+        self.assertEqual(balance.quantity, 2)
 
     def _legacy_stock(self):
         receipt = self.receive(3, "10", delivery="0.02")
@@ -414,6 +435,22 @@ class FIFOStockTests(TestCase):
         opening.refresh_from_db()
         self.assertEqual((opening.remaining_quantity, opening.remaining_cost), (0, 0))
 
+    def test_repost_replaces_saved_fifo_cost_from_an_average_cost_opening_lot(self):
+        receipt, _, old_sale, sale, opening = self._legacy_stock()
+        line = sale.items.get()
+        self.assertEqual(line.fifo_cost, 8)
+        self.assertEqual(sale.net_profit, 22)
+        self.assertEqual(StockAllocation.objects.get(sale_item=line).lot_id, opening.pk)
+
+        process_sale_unpost(sale)
+        process_sale_post(sale)
+
+        line.refresh_from_db()
+        self.assertEqual(line.fifo_cost, Decimal("10.01"))
+        self.assertEqual(sale.net_profit, Decimal("19.99"))
+        self.assertEqual(StockAllocation.objects.get(sale_item=line).lot.receipt_item.receipt_id, receipt.pk)
+        self.assertEqual(old_sale.net_profit, 22)
+
     def test_repost_repairs_preexisting_average_cost_return(self):
         receipt = self.receive(3, "10", delivery="0.02")
         balance = StockBalance.objects.get(product=self.product, warehouse=self.warehouse)
@@ -484,6 +521,7 @@ class FIFOStockTests(TestCase):
         self.assertTrue(Transaction.objects.filter(pk=issue.pk).exists())
 
         purchase = Transaction.objects.create(type="IN", product=self.product, warehouse=self.warehouse, quantity=1)
+        StockBalance.objects.filter(product=self.product).update(quantity=3)
         with self.assertRaisesMessage(InventoryError, f"Движение №{purchase.pk}"):
             recalculate_fifo_cost([self.product.pk])
 
